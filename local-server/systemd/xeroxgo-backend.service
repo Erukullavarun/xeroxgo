@@ -1,0 +1,26 @@
+[Unit]
+Description=XeroxGo Offline FastAPI Backend Server
+After=network.target cups.service
+Wants=cups.service
+
+[Service]
+Type=simple
+User=xeroxgo
+Group=xeroxgo
+WorkingDirectory=/opt/xeroxgo/backend
+Environment="PATH=/opt/xeroxgo/backend/.venv/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="PYTHONUNBUFFERED=1"
+EnvironmentFile=-/opt/xeroxgo/.env
+ExecStart=/opt/xeroxgo/backend/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 2 --timeout-keep-alive 60
+Restart=always
+RestartSec=3s
+LimitNOFILE=65536
+
+# Sandboxing & Security Hardening
+ProtectSystem=full
+ProtectHome=true
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

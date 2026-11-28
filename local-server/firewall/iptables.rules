@@ -1,0 +1,36 @@
+# XeroxGo Local Network Firewall Rules (iptables)
+# Customer Isolation & Port Protection for Raspberry Pi OS
+
+*filter
+:INPUT DROP [0:0]
+:FORWARD DROP [0:0]
+:OUTPUT ACCEPT [0:0]
+
+# 1. Allow loopback traffic
+-A INPUT -i lo -j ACCEPT
+
+# 2. Allow established and related connections
+-A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+
+# 3. Allow DHCP requests from customers (port 67 UDP)
+-A INPUT -p udp --dport 67 --sport 68 -j ACCEPT
+
+# 4. Allow DNS queries from customers (port 53 UDP/TCP)
+-A INPUT -p udp --dport 53 -j ACCEPT
+-A INPUT -p tcp --dport 53 -j ACCEPT
+
+# 5. Allow HTTP (Port 80) for XeroxGo website
+-A INPUT -p tcp --dport 80 -j ACCEPT
+
+# 6. BLOCK SSH (Port 22) and CUPS Admin (Port 631) from customer Wi-Fi interface (wlan0)
+-A INPUT -i wlan0 -p tcp --dport 22 -j DROP
+-A INPUT -i wlan0 -p tcp --dport 631 -j DROP
+
+# 7. Allow SSH and CUPS Admin ONLY from dedicated ethernet management interface (eth0)
+-A INPUT -i eth0 -p tcp --dport 22 -j ACCEPT
+-A INPUT -i eth0 -p tcp --dport 631 -j ACCEPT
+
+# 8. Drop all other incoming traffic
+-A INPUT -j DROP
+
+COMMIT

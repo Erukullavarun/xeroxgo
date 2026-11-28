@@ -1,0 +1,43 @@
+# Environment & Secrets
+.env
+.env.local
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyd
+*.so
+.venv/
+env/
+venv/
+*.egg-info/
+dist/
+build/
+
+# Node & Frontend
+node_modules/
+frontend/node_modules/
+.npm
+.vite/
+
+# SQLite Database & Storage
+backend/*.db-wal
+backend/*.db-shm
+storage/uploads/*
+!storage/uploads/.gitkeep
+storage/quarantine/*
+!storage/quarantine/.gitkeep
+storage/previews/*
+!storage/previews/.gitkeep
+storage/print-ready/*
+!storage/print-ready/.gitkeep
+storage/temporary/*
+!storage/temporary/.gitkeep
+
+# Operating System & IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
