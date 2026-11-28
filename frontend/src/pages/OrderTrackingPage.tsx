@@ -105,7 +105,7 @@ export const OrderTrackingPage: React.FC = () => {
             <ArrowLeft className="w-4 h-4" />
             <span>New Print Job</span>
           </Link>
-          <span className="text-xs font-bold text-slate-900">XeroxGo Live Token</span>
+          <span className="text-xs font-bold text-slate-900">Order Status</span>
         </div>
       </header>
 
@@ -161,7 +161,7 @@ export const OrderTrackingPage: React.FC = () => {
           {/* Instructions upon completion */}
           {isCompleted && (
             <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-900 text-xs font-medium space-y-1">
-              <p className="font-bold text-sm">Your documents are ready!</p>
+              <p className="font-bold text-sm">Your prints are ready</p>
               <p>{t.counterInstruction}</p>
             </div>
           )}

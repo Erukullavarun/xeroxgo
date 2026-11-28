@@ -59,7 +59,7 @@ export const TvDisplayPage: React.FC = () => {
                 HP Smart Tank 585
               </span>
             </div>
-            <p className="text-xs text-slate-400 font-medium">Scan. Customize. Print. Collect.</p>
+            <p className="text-xs text-slate-400 font-medium">Self-service shop printing</p>
           </div>
         </div>
 
@@ -155,7 +155,7 @@ export const TvDisplayPage: React.FC = () => {
       {/* Footer Instructions */}
       <footer className="border-t border-slate-800 pt-4 flex flex-col sm:flex-row items-center justify-between text-xs text-slate-400">
         <span>Connect Wi-Fi: XeroxGo-Local • Web URL: http://192.168.50.10</span>
-        <span>HP Smart Tank 585 Automatic Self-Service Printing</span>
+        <span>HP Smart Tank 585 Queue Monitor</span>
       </footer>
     </div>
   );

@@ -78,6 +78,9 @@ export interface CollageSlot {
   fit_mode: 'fit' | 'fill' | 'custom_size';
   custom_width_mm?: number;
   custom_height_mm?: number;
+  width_mm?: number;
+  height_mm?: number;
+  aspect_ratio_locked?: boolean;
   unit?: 'mm' | 'cm' | 'in';
   preset_name?: string;
   preset?: string;
@@ -112,6 +115,7 @@ export interface CostEstimate {
 export interface OrderTracking {
   order_id: string;
   token_number: string;
+  tracking_secret?: string;
   status: OrderStatus;
   queue_position: number;
   total_pages: number;

@@ -1,71 +1,77 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
-  Upload, FileText, Image as ImageIcon, Camera, Trash2,
-  Check, AlertCircle, Plus, Minus, Info, Printer,
-  Sparkles, ExternalLink, RefreshCw, Ruler, X, HelpCircle, Search
+  FileText, Image as ImageIcon, LayoutGrid, Search, ArrowLeft,
+  Printer, Check, AlertCircle, RefreshCw, HelpCircle, Wifi, ExternalLink
 } from 'lucide-react';
 import {
   SystemSessionInfo, UploadedFileItem, PrintPreferences, CostEstimate,
-  CollageConfig, ColorMode, SupportedPaperSize
+  CollageConfig, PrinterStatusInfo, OrderTracking
 } from '../types';
 import { Language, translations } from '../utils/translations';
-import { Navbar } from '../components/Navbar';
-import { DocumentScanner } from '../components/DocumentScanner';
+import { AppHeader } from '../components/AppHeader';
+import { UploadZone } from '../components/UploadZone';
+import { FileList } from '../components/FileList';
+import { PrintSettings } from '../components/PrintSettings';
 import { CollageEditor } from '../components/CollageEditor';
 import { ImageResizeEditor } from '../components/ImageResizeEditor';
 import { LivePrintPreviewModal } from '../components/LivePrintPreviewModal';
+import { BottomActionBar } from '../components/BottomActionBar';
+import { TokenDisplay } from '../components/TokenDisplay';
+import { DocumentScanner } from '../components/DocumentScanner';
 import {
   getSession, uploadDocument, deleteDocument, generateLivePreview,
-  submitPrintOrder, getQueueStatus
+  submitPrintOrder, getQueueStatus, getPrinterStatus, getOrderStatus, cancelOrder
 } from '../services/api';
 
 export const CustomerUploadPage: React.FC = () => {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
 
-  // Bilingual Language State
+  // Language state
   const [lang, setLang] = useState<Language>('en');
   const t = translations[lang];
 
-  // System Session State
+  // Session & hardware telemetry
   const [session, setSession] = useState<SystemSessionInfo | null>(null);
-  const [isLoadingSession, setIsLoadingSession] = useState<boolean>(true);
-  const [sessionError, setSessionError] = useState<string | null>(null);
+  const [printerStatus, setPrinterStatus] = useState<PrinterStatusInfo | null>(null);
   const [activeQueueLength, setActiveQueueLength] = useState<number>(0);
+  const [isServerDisconnected, setIsServerDisconnected] = useState<boolean>(false);
 
-  // Uploaded Files
+  // Workflow view mode: 'home' | 'documents' | 'photos' | 'collage'
+  const [activeWorkflow, setActiveWorkflow] = useState<'home' | 'documents' | 'photos' | 'collage'>('home');
+
+  // Uploaded files
   const [files, setFiles] = useState<UploadedFileItem[]>([]);
   const [isUploading, setIsUploading] = useState<boolean>(false);
+  const [uploadProgress, setUploadProgress] = useState<number | undefined>(undefined);
   const [uploadError, setUploadError] = useState<string | null>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Print Mode: 'standard' or 'collage'
-  const [printMode, setPrintMode] = useState<'standard' | 'collage'>('standard');
-
-  // Scanner modal state
+  // Modals
   const [showScanner, setShowScanner] = useState<boolean>(false);
-
-  // Individual Image resize editor modal
   const [editingFileId, setEditingFileId] = useState<string | null>(null);
-
-  // Live Print Preview Modal
   const [showPreviewModal, setShowPreviewModal] = useState<boolean>(false);
-  const [previewEstimate, setPreviewEstimate] = useState<CostEstimate | null>(null);
   const [isPreviewLoading, setIsPreviewLoading] = useState<boolean>(false);
+  const [previewEstimate, setPreviewEstimate] = useState<CostEstimate | null>(null);
 
-  // Token Tracking search input
+  // Active Submitted Order Tracking State
+  const [activeOrder, setActiveOrder] = useState<OrderTracking | null>(null);
+  const [isCancellingOrder, setIsCancellingOrder] = useState<boolean>(false);
+
+  // Track Token input on homepage
   const [trackTokenInput, setTrackTokenInput] = useState<string>('');
+  const [trackError, setTrackError] = useState<string | null>(null);
+  const [isTrackSearching, setIsTrackSearching] = useState<boolean>(false);
 
-  // 6-Image Collage Configuration (Mandatory 2x3 layout, max 6 per page)
+  // 6-Image Collage Configuration (Mandatory 2x3 layout)
   const [collageConfig, setCollageConfig] = useState<CollageConfig>({
     pages: [],
     spacing_mm: 4,
     margin_mm: 10,
-    border_enabled: false
+    border_enabled: false,
   });
 
-  // Printing Preferences (HP Smart Tank 585 defaults)
+  // Printing Settings (HP Smart Tank 585 defaults)
   const [preferences, setPreferences] = useState<PrintPreferences>({
     color_mode: 'monochrome',
     paper_size: 'A4',
@@ -77,645 +83,462 @@ export const CustomerUploadPage: React.FC = () => {
     custom_scale_percent: 100,
     quality: 'normal',
     collated: true,
-    customer_notes: ''
+    customer_notes: '',
   });
 
-  // Submission State
+  // Submission state
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
-  // Active Tab for Help / Instructions
-  const [activeNavTab, setActiveNavTab] = useState<'print' | 'track' | 'help'>('print');
+  // 1. Initial Telemetry & Session Fetch
+  const loadSystemState = async () => {
+    try {
+      const savedToken = localStorage.getItem('xeroxgo_session_token') || undefined;
+      const sess = await getSession(savedToken);
+      setSession(sess);
+      localStorage.setItem('xeroxgo_session_token', sess.session_token);
 
-  // 1. Fetch Local Session & Queue Status
-  useEffect(() => {
-    async function loadSession() {
-      try {
-        setIsLoadingSession(true);
-        const savedToken = localStorage.getItem('xeroxgo_session_token') || undefined;
-        const data = await getSession(savedToken);
-        setSession(data);
-        localStorage.setItem('xeroxgo_session_token', data.session_token);
+      const pStat = await getPrinterStatus().catch(() => null);
+      if (pStat) setPrinterStatus(pStat);
 
-        // Fetch queue status
-        const qData = await getQueueStatus().catch(() => ({ active_queue_length: 0 }));
-        setActiveQueueLength(qData.active_queue_length);
-      } catch (err: any) {
-        setSessionError(err.message || 'Could not connect to local XeroxGo server');
-      } finally {
-        setIsLoadingSession(false);
-      }
+      const qStat = await getQueueStatus().catch(() => ({ active_queue_length: 0 }));
+      setActiveQueueLength(qStat.active_queue_length);
+
+      setIsServerDisconnected(false);
+    } catch {
+      setIsServerDisconnected(true);
     }
-    loadSession();
+  };
+
+  useEffect(() => {
+    loadSystemState();
+    const interval = setInterval(loadSystemState, 8000);
+    return () => clearInterval(interval);
   }, []);
+
+  // Poll order tracking if active order is present
+  useEffect(() => {
+    if (!activeOrder || activeOrder.status === 'completed' || activeOrder.status === 'cancelled') return;
+    const interval = setInterval(async () => {
+      try {
+        const updated = await getOrderStatus(activeOrder.order_id, activeOrder.tracking_secret);
+        setActiveOrder(updated);
+      } catch {
+        // Keep existing on transient network drop
+      }
+    }, 3500);
+    return () => clearInterval(interval);
+  }, [activeOrder]);
 
   // Handle Multi-file Upload
   const handleFilesSelected = async (selectedFiles: FileList | null) => {
     if (!selectedFiles || selectedFiles.length === 0 || !session) return;
     setIsUploading(true);
+    setUploadProgress(10);
     setUploadError(null);
 
-    const newUploadedItems: UploadedFileItem[] = [];
+    const newUploaded: UploadedFileItem[] = [];
 
     for (let i = 0; i < selectedFiles.length; i++) {
       const f = selectedFiles[i];
       try {
+        setUploadProgress(Math.round(((i + 0.5) / selectedFiles.length) * 100));
         const item = await uploadDocument(f, session.session_token);
-        newUploadedItems.push(item);
+        newUploaded.push(item);
       } catch (err: any) {
-        setUploadError(err.message || `Failed to upload ${f.name}`);
+        setUploadError(err.message || `Failed to process ${f.name}`);
       }
     }
 
-    if (newUploadedItems.length > 0) {
-      setFiles((prev) => [...prev, ...newUploadedItems]);
-      const hasImages = newUploadedItems.some((f) => ['jpg', 'jpeg', 'png', 'webp', 'heic'].includes(f.file_type));
-      if (hasImages && files.length === 0 && newUploadedItems.length >= 2) {
-        setPrintMode('collage');
+    setUploadProgress(100);
+    setTimeout(() => {
+      setIsUploading(false);
+      setUploadProgress(undefined);
+    }, 300);
+
+    if (newUploaded.length > 0) {
+      setFiles((prev) => [...prev, ...newUploaded]);
+      if (activeWorkflow === 'home') {
+        const hasDocs = newUploaded.some((f) => ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt'].includes(f.file_type));
+        setActiveWorkflow(hasDocs ? 'documents' : 'photos');
       }
     }
-
-    setIsUploading(false);
   };
 
   const handleRemoveFile = async (fileId: string) => {
     try {
       await deleteDocument(fileId);
     } catch {
-      // Ignore cleanup error if already removed
+      // Ignore cleanup error
     }
     setFiles((prev) => prev.filter((f) => f.id !== fileId));
   };
 
-  // Open Live Preview
+  // Open Live Print Preview
   const handleOpenPreview = async () => {
     if (!session || files.length === 0) return;
+    setIsPreviewLoading(true);
+    setSubmitError(null);
+
     try {
-      setIsPreviewLoading(true);
-      setSubmitError(null);
-      const est = await generateLivePreview(
+      const fileIds = files.map((f) => f.id);
+      const estimate = await generateLivePreview(
         session.session_token,
-        files.map((f) => f.id),
-        printMode,
+        fileIds,
+        activeWorkflow === 'collage' ? 'collage' : 'standard',
         preferences,
-        printMode === 'collage' ? collageConfig : undefined
+        activeWorkflow === 'collage' ? collageConfig : undefined
       );
-      setPreviewEstimate(est);
+      setPreviewEstimate(estimate);
       setShowPreviewModal(true);
     } catch (err: any) {
-      setSubmitError(err.message || 'Could not generate document preview');
+      setSubmitError(err.message || 'Failed to generate print preview.');
     } finally {
       setIsPreviewLoading(false);
     }
   };
 
-  // Submit Order (Prints automatically without administrator approval!)
+  // Confirm and Submit Order (Strictly Zero Admin Approval Required)
   const handleConfirmPrint = async () => {
     if (!session || files.length === 0) return;
-    try {
-      setIsSubmitting(true);
-      setSubmitError(null);
+    setIsSubmitting(true);
+    setSubmitError(null);
 
+    try {
+      const fileIds = files.map((f) => f.id);
       const res = await submitPrintOrder(
         session.session_token,
-        files.map((f) => f.id),
-        printMode,
+        fileIds,
+        activeWorkflow === 'collage' ? 'collage' : 'standard',
         preferences,
-        printMode === 'collage' ? collageConfig : undefined
+        activeWorkflow === 'collage' ? collageConfig : undefined
       );
 
       setShowPreviewModal(false);
-      // Directly route customer to digital token tracking page!
-      navigate(`/track/${res.order_id}?secret=${encodeURIComponent(res.tracking_secret)}`);
+      const trackingData = await getOrderStatus(res.order_id, res.tracking_secret).catch(() => ({
+        order_id: res.order_id,
+        token_number: res.token_number,
+        tracking_secret: res.tracking_secret,
+        status: (res.status as any) || 'queued',
+        queue_position: res.queue_position,
+        total_pages: totalPages,
+        estimated_sheets: res.estimated_sheets,
+        total_amount: res.total_amount,
+        copies: preferences.copies,
+        color_mode: preferences.color_mode,
+        created_at: new Date().toISOString(),
+        estimated_wait_time_minutes: res.estimated_wait_time_minutes,
+        can_cancel: true,
+        status_message: res.message,
+      }));
+      setActiveOrder(trackingData);
+      setFiles([]);
     } catch (err: any) {
-      setSubmitError(err.message || 'Order submission failed.');
+      setSubmitError(err.message || 'Failed to submit print order to HP Smart Tank 585.');
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const handleTrackSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!trackTokenInput.trim()) return;
-    navigate(`/track/${encodeURIComponent(trackTokenInput.trim())}`);
+  // Cancel order in queue
+  const handleCancelActiveOrder = async () => {
+    if (!activeOrder) return;
+    setIsCancellingOrder(true);
+    try {
+      await cancelOrder(activeOrder.order_id, activeOrder.tracking_secret);
+      setActiveOrder({
+        ...activeOrder,
+        status: 'cancelled',
+        status_message: 'Print order was cancelled by customer.',
+      });
+    } catch (err: any) {
+      alert(err.message || 'Could not cancel order.');
+    } finally {
+      setIsCancellingOrder(false);
+    }
   };
 
-  if (isLoadingSession) {
-    return (
-      <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-4">
-        <div className="w-10 h-10 border-4 border-blue-600 border-t-transparent rounded-full animate-spin mb-3"></div>
-        <p className="text-sm font-semibold text-slate-700">Connecting to local XeroxGo server...</p>
-        <p className="text-xs text-slate-400 mt-1">HP Smart Tank 585 Self-Service Network</p>
-      </div>
-    );
-  }
+  // Token Tracking search
+  const handleSearchToken = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const token = trackTokenInput.trim().toUpperCase();
+    if (!token) return;
+    setIsTrackSearching(true);
+    setTrackError(null);
 
-  if (sessionError) {
-    return (
-      <div className="min-h-screen bg-slate-50 flex flex-col items-center justify-center p-4">
-        <div className="bg-white p-6 rounded-xl shadow-sm border border-red-200 max-w-md text-center">
-          <AlertCircle className="w-10 h-10 text-red-600 mx-auto mb-3" />
-          <h2 className="text-lg font-bold text-slate-900 mb-1">Local Network Notice</h2>
-          <p className="text-xs text-slate-600 mb-4">{sessionError}</p>
-          <p className="text-xs text-slate-500 mb-4">
-            Please make sure your phone is connected to the XeroxGo local Wi-Fi router.
-          </p>
-          <button
-            onClick={() => window.location.reload()}
-            className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs rounded-md shadow-sm transition-colors"
-          >
-            Retry Connection
-          </button>
-        </div>
-      </div>
-    );
-  }
+    try {
+      // Direct navigation if user has order
+      navigate(`/track/${token}`);
+    } catch {
+      setTrackError('Order not found. Please check your token number.');
+    } finally {
+      setIsTrackSearching(false);
+    }
+  };
 
-  const imageFiles = files.filter((f) => ['jpg', 'jpeg', 'png', 'webp', 'heic'].includes(f.file_type));
+  // Reset to print another document
+  const handlePrintAnother = () => {
+    setActiveOrder(null);
+    setFiles([]);
+    setActiveWorkflow('home');
+  };
+
+  const totalPages = activeWorkflow === 'collage'
+    ? Math.max(1, Math.ceil(files.length / 6))
+    : files.reduce((acc, f) => acc + (f.page_count || 1), 0);
 
   return (
-    <div className="min-h-screen bg-slate-50 flex flex-col justify-between">
-      <div>
-        <Navbar
-          session={session}
-          lang={lang}
-          onLanguageToggle={() => setLang(lang === 'en' ? 'te' : 'en')}
-          activeQueueLength={activeQueueLength}
-        />
+    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col font-sans">
+      {/* 1. Unslop Header */}
+      <AppHeader
+        printerStatus={printerStatus}
+        activeQueueLength={activeQueueLength}
+        currentLang={lang}
+        onLanguageChange={setLang}
+      />
 
-        <main className="max-w-4xl mx-auto px-4 py-5 space-y-5">
-          {/* Top Tabs: Print, Track Token, Instructions */}
-          <div className="flex border-b border-slate-200 bg-white rounded-t-lg px-2 pt-2 space-x-2 text-xs font-semibold">
-            <button
-              onClick={() => setActiveNavTab('print')}
-              className={`pb-2.5 px-3 border-b-2 transition-colors flex items-center space-x-1.5 ${
-                activeNavTab === 'print'
-                  ? 'border-blue-600 text-blue-600 font-bold'
-                  : 'border-transparent text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <Printer className="w-4 h-4" />
-              <span>{t.uploadDocumentsTab}</span>
-            </button>
-            <button
-              onClick={() => setActiveNavTab('track')}
-              className={`pb-2.5 px-3 border-b-2 transition-colors flex items-center space-x-1.5 ${
-                activeNavTab === 'track'
-                  ? 'border-blue-600 text-blue-600 font-bold'
-                  : 'border-transparent text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <Search className="w-4 h-4" />
-              <span>{t.trackOrderTab}</span>
-            </button>
-            <button
-              onClick={() => setActiveNavTab('help')}
-              className={`pb-2.5 px-3 border-b-2 transition-colors flex items-center space-x-1.5 ${
-                activeNavTab === 'help'
-                  ? 'border-blue-600 text-blue-600 font-bold'
-                  : 'border-transparent text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <HelpCircle className="w-4 h-4" />
-              <span>{t.helpTab}</span>
-            </button>
+      {/* Disconnection Banner (if offline server unreachable) */}
+      {isServerDisconnected && (
+        <div className="bg-amber-500 text-white px-4 py-2 text-xs font-medium text-center flex items-center justify-center gap-2">
+          <AlertCircle className="w-4 h-4" />
+          <span>{t.reconnectingServer}</span>
+        </div>
+      )}
+
+      {/* 2. Main Content Container */}
+      <main className="flex-1 max-w-4xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-8 flex flex-col">
+        {/* If Active Order Submitted: Show Clean Token Display */}
+        {activeOrder ? (
+          <div className="flex-1 flex items-center justify-center py-6">
+            <TokenDisplay
+              tracking={activeOrder}
+              onCancelOrder={handleCancelActiveOrder}
+              isCancelling={isCancellingOrder}
+              onPrintAnother={handlePrintAnother}
+            />
           </div>
-
-          {/* TAB 1: PRINTING INTERFACE */}
-          {activeNavTab === 'print' && (
-            <div className="space-y-5">
-              {/* Notice: No Administrator Approval Required */}
-              <div className="bg-blue-50 border border-blue-200 text-blue-900 px-4 py-2.5 rounded-lg flex items-center justify-between text-xs font-medium shadow-xs">
-                <div className="flex items-center space-x-2">
-                  <span className="w-2 h-2 rounded-full bg-blue-600 animate-pulse"></span>
-                  <span>Automatic self-service: Documents print directly to HP Smart Tank 585 without staff approval.</span>
-                </div>
-                <span className="font-bold text-blue-800 hidden sm:inline">100% Offline</span>
-              </div>
-
-              {/* Mode Selector: Standard Document vs 6-Image Collage */}
-              <div className="flex border border-slate-200 rounded-lg p-1 bg-white shadow-xs text-xs font-semibold">
-                <button
-                  type="button"
-                  onClick={() => setPrintMode('standard')}
-                  className={`flex-1 py-2.5 rounded-md flex items-center justify-center space-x-2 transition-colors ${
-                    printMode === 'standard'
-                      ? 'bg-blue-600 text-white shadow-sm font-bold'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  <FileText className="w-4 h-4" />
-                  <span>{t.uploadDocumentsTab}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setPrintMode('collage')}
-                  className={`flex-1 py-2.5 rounded-md flex items-center justify-center space-x-2 transition-colors ${
-                    printMode === 'collage'
-                      ? 'bg-blue-600 text-white shadow-sm font-bold'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  <ImageIcon className="w-4 h-4" />
-                  <span>{t.collageTab}</span>
-                </button>
-              </div>
-
-              {/* File Upload Dropzone */}
-              <div
-                onDragOver={(e) => e.preventDefault()}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  handleFilesSelected(e.dataTransfer.files);
-                }}
-                className="border-2 border-dashed border-slate-300 hover:border-blue-500 rounded-xl p-6 sm:p-8 bg-white text-center transition-colors shadow-xs"
-              >
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  multiple
-                  accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.jpg,.jpeg,.png,.webp,.txt,.heic"
-                  onChange={(e) => handleFilesSelected(e.target.files)}
-                  className="hidden"
-                />
-
-                <div className="w-12 h-12 rounded-full bg-blue-50 text-blue-600 flex items-center justify-center mx-auto mb-3">
-                  <Upload className="w-6 h-6" />
-                </div>
-
-                <h3 className="text-base font-bold text-slate-900 mb-1">{t.dropzoneTitle}</h3>
-                <p className="text-xs text-slate-500 max-w-md mx-auto mb-4">{t.dropzoneSub}</p>
-
-                <div className="flex flex-wrap items-center justify-center gap-3">
-                  <button
-                    type="button"
-                    disabled={isUploading}
-                    onClick={() => fileInputRef.current?.click()}
-                    className="bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-semibold text-xs px-5 py-2.5 rounded-md shadow-sm transition-colors flex items-center space-x-2"
-                  >
-                    <Upload className="w-4 h-4" />
-                    <span>{isUploading ? 'Uploading...' : t.browseFiles}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setShowScanner(true)}
-                    className="bg-slate-100 hover:bg-slate-200 text-slate-800 font-semibold text-xs px-4 py-2.5 rounded-md border border-slate-300 transition-colors flex items-center space-x-2"
-                  >
-                    <Camera className="w-4 h-4 text-blue-600" />
-                    <span>{t.useCamera}</span>
-                  </button>
-                </div>
-
-                {uploadError && (
-                  <p className="mt-3 text-xs text-red-600 font-semibold flex items-center justify-center space-x-1">
-                    <AlertCircle className="w-4 h-4" /> <span>{uploadError}</span>
-                  </p>
-                )}
-              </div>
-
-              {/* Uploaded Files Summary List */}
-              {files.length > 0 && (
-                <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-xs space-y-3">
-                  <div className="flex items-center justify-between pb-2 border-b border-slate-100">
-                    <h4 className="font-bold text-slate-900 text-xs uppercase tracking-wider">
-                      {t.uploadedFiles} ({files.length})
-                    </h4>
-                    <span className="text-[11px] text-slate-500 font-medium">{t.reorderHint}</span>
-                  </div>
-
-                  <div className="space-y-2">
-                    {files.map((file, idx) => (
-                      <div
-                        key={file.id}
-                        className="flex items-center justify-between gap-3 p-2.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-white transition-colors text-xs"
-                      >
-                        <div className="flex items-center space-x-3 overflow-hidden">
-                          <span className="w-5 text-center font-bold text-slate-400 text-[11px]">#{idx + 1}</span>
-                          <div className="w-9 h-9 rounded bg-blue-50 text-blue-700 flex items-center justify-center font-bold text-xs uppercase shrink-0">
-                            {file.file_type.slice(0, 3)}
-                          </div>
-                          <div className="overflow-hidden">
-                            <p className="font-semibold text-slate-900 truncate max-w-xs sm:max-w-md">
-                              {file.original_filename}
-                            </p>
-                            <p className="text-[11px] text-slate-500">
-                              {file.page_count} {file.page_count === 1 ? t.page : t.pages} • {(file.file_size_bytes / 1024).toFixed(0)} KB
-                            </p>
-                          </div>
-                        </div>
-
-                        <div className="flex items-center space-x-2 shrink-0">
-                          {printMode === 'standard' && ['jpg', 'jpeg', 'png', 'webp', 'heic'].includes(file.file_type) && (
-                            <button
-                              type="button"
-                              onClick={() => setEditingFileId(file.id)}
-                              className="px-2 py-1 rounded text-blue-600 hover:bg-blue-50 border border-blue-200 flex items-center space-x-1 text-[11px] font-semibold"
-                            >
-                              <Ruler className="w-3.5 h-3.5" />
-                              <span className="hidden sm:inline">Exact Size</span>
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveFile(file.id)}
-                            className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {/* 6-IMAGE COLLAGE EDITOR COMPONENT (Section 10 & 11) */}
-              {printMode === 'collage' && imageFiles.length > 0 && (
-                <CollageEditor
-                  files={imageFiles}
-                  lang={lang}
-                  onConfigChange={setCollageConfig}
-                  onRemoveFile={handleRemoveFile}
-                  onSwitchToIndividual={() => setPrintMode('standard')}
-                />
-              )}
-
-              {/* PRINTING SETTINGS FORM (Section 13) */}
-              {files.length > 0 && (
-                <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs space-y-5">
-                  <div className="border-b border-slate-100 pb-2 flex items-center justify-between">
-                    <h4 className="font-bold text-slate-900 text-sm">{t.printPreferences}</h4>
-                    <span className="text-xs font-medium text-slate-500">HP Smart Tank 585 Settings</span>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-                    {/* Color Mode */}
-                    <div>
-                      <label className="block font-semibold text-slate-700 mb-1.5">{t.colorMode}</label>
-                      <div className="grid grid-cols-2 gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setPreferences({ ...preferences, color_mode: 'monochrome' })}
-                          className={`py-2 px-3 rounded-md border font-semibold transition-colors text-center ${
-                            preferences.color_mode === 'monochrome'
-                              ? 'border-blue-600 bg-blue-50 text-blue-900'
-                              : 'border-slate-200 hover:border-slate-300 text-slate-700'
-                          }`}
-                        >
-                          {t.blackAndWhite}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setPreferences({ ...preferences, color_mode: 'color' })}
-                          className={`py-2 px-3 rounded-md border font-semibold transition-colors text-center ${
-                            preferences.color_mode === 'color'
-                              ? 'border-blue-600 bg-blue-50 text-blue-900'
-                              : 'border-slate-200 hover:border-slate-300 text-slate-700'
-                          }`}
-                        >
-                          {t.color}
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Paper Size: NO A3 supported */}
-                    <div>
-                      <label className="block font-semibold text-slate-700 mb-1.5">{t.paperSize}</label>
-                      <select
-                        value={preferences.paper_size}
-                        disabled={printMode === 'collage'} // Collage is strictly A4 portrait
-                        onChange={(e) => setPreferences({ ...preferences, paper_size: e.target.value as SupportedPaperSize })}
-                        className="w-full border border-slate-300 rounded-md px-3 py-2 bg-white text-xs font-medium focus:ring-1 focus:ring-blue-600"
-                      >
-                        <option value="A4">A4 (210 × 297 mm) — Default Plain Paper</option>
-                        <option value="A6">A6 (105 × 148 mm)</option>
-                        <option value="B5">B5 (176 × 250 mm)</option>
-                        <option value="Letter">Letter (8.5 × 11 in)</option>
-                        <option value="Legal">Legal (8.5 × 14 in)</option>
-                        <option value="4x6 Photo">4 × 6 Photo Paper</option>
-                      </select>
-                    </div>
-
-                    {/* Orientation */}
-                    <div>
-                      <label className="block font-semibold text-slate-700 mb-1.5">{t.orientation}</label>
-                      <div className="grid grid-cols-2 gap-2">
-                        <button
-                          type="button"
-                          disabled={printMode === 'collage'}
-                          onClick={() => setPreferences({ ...preferences, orientation: 'portrait' })}
-                          className={`py-2 px-3 rounded-md border font-semibold transition-colors text-center ${
-                            preferences.orientation === 'portrait'
-                              ? 'border-blue-600 bg-blue-50 text-blue-900'
-                              : 'border-slate-200 hover:border-slate-300 text-slate-700'
-                          }`}
-                        >
-                          {t.portrait}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={printMode === 'collage'}
-                          onClick={() => setPreferences({ ...preferences, orientation: 'landscape' })}
-                          className={`py-2 px-3 rounded-md border font-semibold transition-colors text-center ${
-                            preferences.orientation === 'landscape'
-                              ? 'border-blue-600 bg-blue-50 text-blue-900'
-                              : 'border-slate-200 hover:border-slate-300 text-slate-700'
-                          }`}
-                        >
-                          {t.landscape}
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Copies: Max 3 copies per order (Abuse Prevention) */}
-                    <div>
-                      <label className="block font-semibold text-slate-700 mb-1.5">{t.copies}</label>
-                      <div className="flex items-center space-x-2">
-                        <button
-                          type="button"
-                          disabled={preferences.copies <= 1}
-                          onClick={() => setPreferences({ ...preferences, copies: Math.max(1, preferences.copies - 1) })}
-                          className="w-9 h-9 border border-slate-300 rounded-md flex items-center justify-center font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-40"
-                        >
-                          -
-                        </button>
-                        <span className="w-12 text-center font-bold text-sm text-slate-900">
-                          {preferences.copies}
-                        </span>
-                        <button
-                          type="button"
-                          disabled={preferences.copies >= 3}
-                          onClick={() => setPreferences({ ...preferences, copies: Math.min(3, preferences.copies + 1) })}
-                          className="w-9 h-9 border border-slate-300 rounded-md flex items-center justify-center font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-40"
-                        >
-                          +
-                        </button>
-                        <span className="text-[11px] text-slate-500 pl-2">Max 3 copies per order</span>
-                      </div>
-                    </div>
-
-                    {/* Page Range Selection */}
-                    <div>
-                      <label className="block font-semibold text-slate-700 mb-1.5">{t.pageRange}</label>
-                      <input
-                        type="text"
-                        value={preferences.page_range}
-                        onChange={(e) => setPreferences({ ...preferences, page_range: e.target.value })}
-                        placeholder={t.pageRangePlaceholder}
-                        className="w-full border border-slate-300 rounded-md px-3 py-2 text-xs focus:ring-1 focus:ring-blue-600"
-                      />
-                      <p className="text-[10px] text-slate-500 mt-1">{t.pageRangeHelp}</p>
-                    </div>
-
-                    {/* Scaling: Fit to Page vs Actual Size */}
-                    <div>
-                      <label className="block font-semibold text-slate-700 mb-1.5">{t.scaling}</label>
-                      <select
-                        value={preferences.scaling}
-                        onChange={(e) => setPreferences({ ...preferences, scaling: e.target.value as any })}
-                        className="w-full border border-slate-300 rounded-md px-3 py-2 bg-white text-xs font-medium focus:ring-1 focus:ring-blue-600"
-                      >
-                        <option value="fit">{t.fitToPage}</option>
-                        <option value="actual">{t.actualSize}</option>
-                      </select>
-                    </div>
-
-                    {/* Quality: Normal, Draft, High */}
-                    <div>
-                      <label className="block font-semibold text-slate-700 mb-1.5">{t.quality}</label>
-                      <select
-                        value={preferences.quality}
-                        onChange={(e) => setPreferences({ ...preferences, quality: e.target.value as any })}
-                        className="w-full border border-slate-300 rounded-md px-3 py-2 bg-white text-xs font-medium focus:ring-1 focus:ring-blue-600"
-                      >
-                        <option value="normal">{t.normal}</option>
-                        <option value="draft">{t.draft}</option>
-                        <option value="high">{t.high}</option>
-                      </select>
-                    </div>
-
-                    {/* Double-sided Notice (Strictly disabled on HP Smart Tank 585) */}
-                    <div>
-                      <label className="block font-semibold text-slate-700 mb-1.5">Sides / Duplex</label>
-                      <div className="p-2.5 bg-slate-100 rounded-md text-xs text-slate-600 flex items-center space-x-2">
-                        <Info className="w-4 h-4 text-slate-500 shrink-0" />
-                        <span>{t.duplexNote}</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  {submitError && (
-                    <div className="p-3 bg-red-50 border border-red-200 text-red-700 text-xs rounded-lg flex items-center space-x-2">
-                      <AlertCircle className="w-4 h-4 shrink-0" />
-                      <span>{submitError}</span>
-                    </div>
-                  )}
-
-                  {/* PREVIEW & PRINT NOW CTA */}
-                  <div className="pt-2 flex flex-col sm:flex-row items-center justify-between gap-3 border-t border-slate-100">
-                    <p className="text-xs text-slate-500">
-                      Print Now triggers immediate printing on the HP Smart Tank 585.
-                    </p>
-                    <button
-                      type="button"
-                      disabled={isPreviewLoading || isSubmitting}
-                      onClick={handleOpenPreview}
-                      className="w-full sm:w-auto px-6 py-3 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-bold text-xs rounded-lg shadow-md transition-colors flex items-center justify-center space-x-2"
-                    >
-                      <Printer className="w-4 h-4" />
-                      <span>{isPreviewLoading ? 'Generating Preview...' : t.previewAndSubmit}</span>
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* TAB 2: TRACK TOKEN */}
-          {activeNavTab === 'track' && (
-            <div className="bg-white border border-slate-200 rounded-xl p-6 shadow-xs max-w-lg mx-auto text-center space-y-4">
-              <div className="w-12 h-12 rounded-full bg-blue-50 text-blue-600 flex items-center justify-center mx-auto">
-                <Search className="w-6 h-6" />
-              </div>
-              <h3 className="text-base font-bold text-slate-900">Track Your Print Order</h3>
-              <p className="text-xs text-slate-500">
-                Enter your order ID or digital token number (e.g. X001) to check live printing status.
+        ) : activeWorkflow === 'home' && files.length === 0 ? (
+          /* ======================================================== */
+          /* STAGE 1: CUSTOMER HOMEPAGE (Anti-AI Unslop Design)      */
+          /* Direct printing application without marketing fluff      */
+          /* ======================================================== */
+          <div className="flex flex-col max-w-2xl mx-auto w-full">
+            {/* Heading */}
+            <div className="mb-6">
+              <h1 className="text-2xl sm:text-[26px] font-bold text-slate-900 tracking-tight mb-1">
+                {t.whatToPrint}
+              </h1>
+              <p className="text-sm text-slate-500">
+                HP Smart Tank 585 • No registration required • Prints automatically
               </p>
-              <form onSubmit={handleTrackSubmit} className="space-y-3">
-                <input
-                  type="text"
-                  value={trackTokenInput}
-                  onChange={(e) => setTrackTokenInput(e.target.value)}
-                  placeholder="Enter Token (e.g. X001) or Order ID"
-                  className="w-full border border-slate-300 rounded-md px-3 py-2.5 text-xs text-center font-bold focus:ring-1 focus:ring-blue-600"
-                />
+            </div>
+
+            {/* 3 Primary Action Options (Clean, compact, vertical) */}
+            <div className="flex flex-col gap-3 mb-8">
+              {/* Option 1: Print Documents */}
+              <button
+                type="button"
+                onClick={() => setActiveWorkflow('documents')}
+                className="flex items-center gap-4 p-4 rounded-xl bg-white border border-slate-200 hover:border-blue-600 hover:shadow-xs transition-all text-left group"
+              >
+                <div className="w-12 h-12 rounded-xl bg-blue-50 text-blue-700 flex items-center justify-center flex-shrink-0 group-hover:bg-blue-700 group-hover:text-white transition-colors">
+                  <FileText className="w-6 h-6" />
+                </div>
+                <div className="flex-1 min-w-0">
+                  <div className="text-base font-semibold text-slate-900 group-hover:text-blue-700 transition-colors">
+                    {t.printDocsOption}
+                  </div>
+                  <div className="text-xs text-slate-500 mt-0.5">
+                    {t.printDocsDesc}
+                  </div>
+                </div>
+              </button>
+
+              {/* Option 2: Print Photos */}
+              <button
+                type="button"
+                onClick={() => setActiveWorkflow('photos')}
+                className="flex items-center gap-4 p-4 rounded-xl bg-white border border-slate-200 hover:border-blue-600 hover:shadow-xs transition-all text-left group"
+              >
+                <div className="w-12 h-12 rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center flex-shrink-0 group-hover:bg-blue-700 group-hover:text-white transition-colors">
+                  <ImageIcon className="w-6 h-6" />
+                </div>
+                <div className="flex-1 min-w-0">
+                  <div className="text-base font-semibold text-slate-900 group-hover:text-blue-700 transition-colors">
+                    {t.printPhotosOption}
+                  </div>
+                  <div className="text-xs text-slate-500 mt-0.5">
+                    {t.printPhotosDesc}
+                  </div>
+                </div>
+              </button>
+
+              {/* Option 3: Create Collage */}
+              <button
+                type="button"
+                onClick={() => setActiveWorkflow('collage')}
+                className="flex items-center gap-4 p-4 rounded-xl bg-white border border-slate-200 hover:border-blue-600 hover:shadow-xs transition-all text-left group"
+              >
+                <div className="w-12 h-12 rounded-xl bg-slate-100 text-slate-700 flex items-center justify-center flex-shrink-0 group-hover:bg-blue-700 group-hover:text-white transition-colors">
+                  <LayoutGrid className="w-6 h-6" />
+                </div>
+                <div className="flex-1 min-w-0">
+                  <div className="text-base font-semibold text-slate-900 group-hover:text-blue-700 transition-colors">
+                    {t.createCollageOption}
+                  </div>
+                  <div className="text-xs text-slate-500 mt-0.5">
+                    {t.createCollageDesc}
+                  </div>
+                </div>
+              </button>
+            </div>
+
+            {/* Track Printing Input */}
+            <div className="p-4 rounded-xl bg-white border border-slate-200 mb-8">
+              <span className="text-xs font-semibold text-slate-800 uppercase tracking-wider block mb-2">
+                Already have a token? Track your print
+              </span>
+              <form onSubmit={handleSearchToken} className="flex gap-2">
+                <div className="relative flex-1">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-3.5" />
+                  <input
+                    type="text"
+                    placeholder="Enter token (e.g. X001)"
+                    value={trackTokenInput}
+                    onChange={(e) => setTrackTokenInput(e.target.value)}
+                    className="w-full h-11 pl-9 pr-3 rounded-lg border border-slate-200 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-blue-700/20"
+                  />
+                </div>
                 <button
                   type="submit"
-                  className="w-full py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-md shadow-xs transition-colors"
+                  disabled={isTrackSearching}
+                  className="h-11 px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-medium text-sm transition-colors"
                 >
-                  Track Order
+                  Track
                 </button>
               </form>
+              {trackError && <p className="text-xs text-rose-600 mt-1.5">{trackError}</p>}
             </div>
-          )}
 
-          {/* TAB 3: HELP & INSTRUCTIONS */}
-          {activeNavTab === 'help' && (
-            <div className="bg-white border border-slate-200 rounded-xl p-6 shadow-xs space-y-5 text-slate-800 text-xs">
-              <div className="border-b border-slate-100 pb-3">
-                <h3 className="text-base font-bold text-slate-900">How to Print with XeroxGo</h3>
-                <p className="text-xs text-slate-500">Fast, offline, self-service printing in 4 easy steps.</p>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="p-3.5 bg-slate-50 rounded-lg border border-slate-200">
-                  <div className="flex items-center space-x-2 font-bold text-blue-700 mb-1">
-                    <span className="w-5 h-5 rounded-full bg-blue-100 flex items-center justify-center text-xs">1</span>
-                    <span>Connect to Wi-Fi</span>
-                  </div>
-                  <p className="text-slate-600 text-[11px]">
-                    Scan QR Code 1 or join the local Wi-Fi network: <b>{session?.wifi_ssid || 'XeroxGo-Local'}</b> (no internet needed).
-                  </p>
+            {/* Brief 3-Step Instructions */}
+            <div className="border-t border-slate-200/80 pt-6">
+              <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider block mb-3">
+                How It Works (Fully Offline)
+              </span>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs text-slate-600">
+                <div className="p-3 rounded-lg bg-white border border-slate-200">
+                  <span className="font-bold text-blue-700 block text-sm mb-0.5">1. Connect</span>
+                  <span>Join local Wi-Fi. No internet or app download needed.</span>
                 </div>
-
-                <div className="p-3.5 bg-slate-50 rounded-lg border border-slate-200">
-                  <div className="flex items-center space-x-2 font-bold text-blue-700 mb-1">
-                    <span className="w-5 h-5 rounded-full bg-blue-100 flex items-center justify-center text-xs">2</span>
-                    <span>Open Website</span>
-                  </div>
-                  <p className="text-slate-600 text-[11px]">
-                    Scan QR Code 2 or open <b>http://{session?.server_ip || '192.168.50.10'}</b> in your phone browser.
-                  </p>
+                <div className="p-3 rounded-lg bg-white border border-slate-200">
+                  <span className="font-bold text-blue-700 block text-sm mb-0.5">2. Customize</span>
+                  <span>Upload files, choose B&W or Color, and check preview.</span>
                 </div>
-
-                <div className="p-3.5 bg-slate-50 rounded-lg border border-slate-200">
-                  <div className="flex items-center space-x-2 font-bold text-blue-700 mb-1">
-                    <span className="w-5 h-5 rounded-full bg-blue-100 flex items-center justify-center text-xs">3</span>
-                    <span>Upload & Customize</span>
-                  </div>
-                  <p className="text-slate-600 text-[11px]">
-                    Upload documents or photos. Choose color or B&W, copies, and customize sizes or 6-photo collage.
-                  </p>
-                </div>
-
-                <div className="p-3.5 bg-slate-50 rounded-lg border border-slate-200">
-                  <div className="flex items-center space-x-2 font-bold text-blue-700 mb-1">
-                    <span className="w-5 h-5 rounded-full bg-blue-100 flex items-center justify-center text-xs">4</span>
-                    <span>Print & Collect</span>
-                  </div>
-                  <p className="text-slate-600 text-[11px]">
-                    Click Print Now. Receive your digital token (e.g. X001) and pick up your documents directly from the HP Smart Tank 585 tray!
-                  </p>
+                <div className="p-3 rounded-lg bg-white border border-slate-200">
+                  <span className="font-bold text-blue-700 block text-sm mb-0.5">3. Collect</span>
+                  <span>Order prints directly on the HP Smart Tank 585 tray.</span>
                 </div>
               </div>
             </div>
-          )}
-        </main>
-      </div>
+          </div>
+        ) : (
+          /* ======================================================== */
+          /* STAGE 2: UPLOAD & CUSTOMIZATION WORKFLOW                 */
+          /* ======================================================== */
+          <div className="flex flex-col gap-6">
+            {/* Back Navigation Bar */}
+            <div className="flex items-center justify-between">
+              <button
+                type="button"
+                onClick={() => {
+                  if (files.length > 0 && !window.confirm('Leave without printing? Uploaded files will be cleared.')) return;
+                  setFiles([]);
+                  setActiveWorkflow('home');
+                }}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 transition-colors"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                <span>{t.backToHome}</span>
+              </button>
 
-      {/* Live Print Preview Modal */}
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-semibold text-slate-700 uppercase tracking-wider">
+                  {activeWorkflow === 'collage' ? 'Collage Mode' : activeWorkflow === 'photos' ? 'Photo Mode' : 'Document Mode'}
+                </span>
+              </div>
+            </div>
+
+            {/* Upload Dropzone */}
+            <UploadZone
+              onFilesSelected={handleFilesSelected}
+              isUploading={isUploading}
+              uploadProgress={uploadProgress}
+              onOpenScanner={() => setShowScanner(true)}
+              acceptedFileTypes={
+                activeWorkflow === 'documents'
+                  ? '.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt'
+                  : '.jpg,.jpeg,.png,.webp,.heic'
+              }
+            />
+
+            {uploadError && (
+              <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700 flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 flex-shrink-0" />
+                <span>{uploadError}</span>
+              </div>
+            )}
+
+            {submitError && (
+              <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700 flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 flex-shrink-0" />
+                <span>{submitError}</span>
+              </div>
+            )}
+
+            {/* If in Collage Workflow: Show 6-Image Collage Editor */}
+            {activeWorkflow === 'collage' ? (
+              <CollageEditor
+                files={files}
+                lang={lang}
+                onConfigChange={setCollageConfig}
+                onRemoveFile={handleRemoveFile}
+                onSwitchToIndividual={() => setActiveWorkflow('photos')}
+              />
+            ) : (
+              /* Standard File List */
+              <FileList
+                files={files}
+                onRemoveFile={handleRemoveFile}
+                onEditImage={(id) => setEditingFileId(id)}
+              />
+            )}
+
+            {/* Printing Preferences Panel */}
+            {files.length > 0 && (
+              <PrintSettings
+                preferences={preferences}
+                onChange={(updated) => setPreferences((p) => ({ ...p, ...updated }))}
+                isCollageMode={activeWorkflow === 'collage'}
+              />
+            )}
+          </div>
+        )}
+      </main>
+
+      {/* 3. Sticky Bottom Action Bar */}
+      {files.length > 0 && !activeOrder && (
+        <BottomActionBar
+          totalFiles={files.length}
+          totalPages={totalPages}
+          colorMode={preferences.color_mode}
+          copies={preferences.copies}
+          onPrimaryClick={handleOpenPreview}
+          isLoading={isPreviewLoading}
+          isDisabled={isUploading || files.length === 0}
+        />
+      )}
+
+      {/* 4. Live Print Preview Modal */}
       <LivePrintPreviewModal
         isOpen={showPreviewModal}
         onClose={() => setShowPreviewModal(false)}
@@ -723,48 +546,34 @@ export const CustomerUploadPage: React.FC = () => {
         isSubmitting={isSubmitting}
         estimate={previewEstimate}
         preferences={preferences}
-        printMode={printMode}
+        printMode={activeWorkflow === 'collage' ? 'collage' : 'standard'}
         lang={lang}
       />
 
-      {/* Single Image Exact Sizing Modal */}
-      {editingFileId && (
-        <ImageResizeEditor
-          file={files.find((f) => f.id === editingFileId)!}
-          isCollageMode={false}
-          lang={lang}
-          onApply={(updatedSlot) => {
-            setEditingFileId(null);
-          }}
-          onClose={() => setEditingFileId(null)}
-        />
-      )}
-
-      {/* Camera Document Scanner Modal */}
+      {/* 5. Document Scanner Modal */}
       {showScanner && (
         <DocumentScanner
           lang={lang}
-          onCapture={(enhancedBlob) => {
-            const capturedFile = new File([enhancedBlob], `scan_${Date.now()}.png`, { type: 'image/png' });
-            setShowScanner(false);
-            const dt = new DataTransfer();
-            dt.items.add(capturedFile);
-            handleFilesSelected(dt.files);
-          }}
           onClose={() => setShowScanner(false)}
+          onCapture={(file) => {
+            const dt = new DataTransfer();
+            dt.items.add(file);
+            handleFilesSelected(dt.files);
+            setShowScanner(false);
+          }}
         />
       )}
 
-      {/* Footer */}
-      <footer className="mt-8 border-t border-slate-200 py-4 bg-white text-center text-xs text-slate-500">
-        <div className="max-w-4xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-2">
-          <span>XeroxGo • {t.tagline}</span>
-          <span>HP Smart Tank 585 Dedicated Offline System</span>
-          <a href="/admin" className="text-slate-400 hover:text-slate-600">
-            Maintenance
-          </a>
-        </div>
-      </footer>
+      {/* 6. Individual Image Resize Editor Modal */}
+      {editingFileId && (
+        <ImageResizeEditor
+          file={files.find((f) => f.id === editingFileId)!}
+          isCollageMode={activeWorkflow === 'collage'}
+          lang={lang}
+          onApply={() => setEditingFileId(null)}
+          onClose={() => setEditingFileId(null)}
+        />
+      )}
     </div>
   );
 };

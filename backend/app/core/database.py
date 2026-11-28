@@ -75,7 +75,7 @@ async def init_db():
                 is_online=True,
                 state="idle",
                 state_reasons=["none"],
-                status_message="Available — Ready for print requests",
+                status_message="Available - ready to print",
                 paper_tray_status="ready"
             )
             session.add(hp_printer)
@@ -83,7 +83,7 @@ async def init_db():
         # 2. Seed System Settings
         default_settings = {
             "shop_name": ("XeroxGo Express", "string", "Display name of the self-service print shop", True),
-            "tagline": ("Scan. Customize. Print. Collect.", "string", "Official system tagline", True),
+            "tagline": ("Self-service shop printing", "string", "Official system tagline", True),
             "auto_print_enabled": ("true", "bool", "Automatic printing without administrator approval", True),
             "server_ip": (settings.SERVER_IP, "string", "Local server IP address", True),
             "wifi_ssid": (settings.WIFI_SSID, "string", "Local Wi-Fi SSID", True),

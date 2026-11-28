@@ -428,7 +428,7 @@ export const ImageResizeEditor: React.FC<ImageResizeEditorProps> = ({
                 <div>
                   <p className="font-semibold">Exceeds 6-image collage cell limit ({cellMaxW_mm} × {cellMaxH_mm} mm)</p>
                   <p className="mt-0.5 text-[11px] text-amber-800">
-                    To prevent overlapping with other images, larger dimensions must be printed in Individual mode.
+                    To prevent overlapping, print larger images in Individual mode.
                   </p>
                   {onSwitchToIndividual && (
                     <button

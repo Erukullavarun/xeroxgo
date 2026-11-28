@@ -12,7 +12,6 @@ __pycache__/
 env/
 venv/
 *.egg-info/
-dist/
 build/
 
 # Node & Frontend

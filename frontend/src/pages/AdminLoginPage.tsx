@@ -27,7 +27,7 @@ export const AdminLoginPage: React.FC = () => {
           X
         </div>
         <h2 className="text-2xl font-bold text-white tracking-tight">XeroxGo Maintenance Console</h2>
-        <p className="mt-1 text-xs text-slate-400">Restricted hardware & diagnostic access for owner</p>
+        <p className="mt-1 text-xs text-slate-400">Hardware and diagnostic controls for shop owner</p>
       </div>
 
       <div className="mt-6 sm:mx-auto sm:w-full sm:max-w-md">

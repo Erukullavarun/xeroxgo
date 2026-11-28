@@ -154,9 +154,9 @@ export const LivePrintPreviewModal: React.FC<LivePrintPreviewModalProps> = ({
 
               {/* Offline Assurance Note */}
               <div className="bg-slate-50 border border-slate-200 rounded p-2.5 text-[11px] text-slate-600">
-                <p className="font-semibold text-slate-800 mb-0.5">Fully Offline Print Submission</p>
+                <p className="font-semibold text-slate-800 mb-0.5">Local Network Printing</p>
                 <p>
-                  No internet required. Order goes straight to the local print queue and prints automatically.
+                  Sent over the local shop network. The job enters the queue and prints in sequence.
                 </p>
               </div>
             </div>

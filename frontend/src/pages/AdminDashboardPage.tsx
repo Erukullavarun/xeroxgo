@@ -48,7 +48,7 @@ export const AdminDashboardPage: React.FC = () => {
         headers: { 'X-Owner-PIN': pin }
       });
       if (res.ok) {
-        alert('Test print page submitted to HP Smart Tank 585! Please check the output tray.');
+        alert('Test print page sent to HP Smart Tank 585. Please check the output tray.');
       } else {
         alert('Failed to trigger test print.');
       }
@@ -204,7 +204,7 @@ export const AdminDashboardPage: React.FC = () => {
                 }`}
               >
                 <Power className="w-4 h-4" />
-                <span>{autoPrintEnabled ? 'Emergency Pause Auto-Printing' : 'Resume Automatic Printing'}</span>
+                <span>{autoPrintEnabled ? 'Pause Automatic Printing' : 'Resume Automatic Printing'}</span>
               </button>
             </div>
           </div>

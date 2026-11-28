@@ -606,9 +606,9 @@ async def get_print_order_status(
     if order.status == "queued":
         msg = f"In queue (Position #{q_pos}). Waiting for printer."
     elif order.status == "printing":
-        msg = "Currently printing on HP Smart Tank 585. Please stand by."
+        msg = "Printing on HP Smart Tank 585."
     elif order.status == "completed":
-        msg = "Printing completed — please check the printer output tray!"
+        msg = "Printing completed. Please check the printer output tray."
     elif order.status == "cancelled":
         msg = "Order was cancelled."
     else:
