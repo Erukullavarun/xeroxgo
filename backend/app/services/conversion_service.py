@@ -116,9 +116,10 @@ class ConversionService:
             raise ValueError("Corrupted or password-protected PDF document")
 
     @staticmethod
-    def render_pdf_page_thumbnail(file_path: str, page_num: int = 0, target_width: int = 400) -> str:
+    def render_pdf_page_thumbnail(file_path: str, page_num: int = 0, target_width: int = 600) -> str:
         """
-        Renders a clean document card preview thumbnail for the customer UI.
+        Renders a real visual page thumbnail from the PDF using PyMuPDF (fitz),
+        falling back to a text-extracted preview only if PyMuPDF cannot open the file.
         """
         try:
             thumb_filename = f"{Path(file_path).stem}_thumb_p{page_num}.png"
@@ -127,17 +128,33 @@ class ConversionService:
             if thumb_path.exists():
                 return str(thumb_path)
 
+            try:
+                import fitz
+                doc = fitz.open(file_path)
+                total_pages = len(doc)
+                if total_pages > 0:
+                    target_idx = page_num if 0 <= page_num < total_pages else 0
+                    page = doc[target_idx]
+                    rect = page.rect
+                    zoom = max(1.0, min(2.5, target_width / max(1.0, rect.width)))
+                    pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+                    pix.save(str(thumb_path))
+                    doc.close()
+                    return str(thumb_path)
+                doc.close()
+            except Exception as fitz_err:
+                logger.warning(f"PyMuPDF thumbnail fallback for {file_path}: {fitz_err}")
+
             reader = PdfReader(file_path)
             total_pages = len(reader.pages)
             if page_num >= total_pages:
                 page_num = 0
 
-            # Render an A4 ratio preview thumbnail
+            # Fallback A4 ratio preview thumbnail
             w, h = 600, 848
             canvas = Image.new("RGB", (w, h), (255, 255, 255))
             draw = ImageDraw.Draw(canvas)
 
-            # Header bar with XeroxGo blue accent
             draw.rectangle([0, 0, w, 50], fill=(29, 78, 216))
             draw.text((25, 18), "XeroxGo Document Preview", fill=(255, 255, 255))
             draw.text((w - 130, 18), f"Page {page_num + 1} of {total_pages}", fill=(220, 235, 255))
@@ -344,6 +361,88 @@ class ConversionService:
                 logger.error(f"LibreOffice conversion failed: {e}")
 
         # If LibreOffice is not installed (e.g. dev/test mode), generate a structured PDF
+        ext = in_file.suffix.lower().lstrip(".")
+        if ext == "docx":
+            try:
+                import docx
+                from reportlab.lib.pagesizes import A4
+                from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+                from reportlab.lib.styles import getSampleStyleSheet
+                from reportlab.lib import colors
+
+                doc = SimpleDocTemplate(str(expected_pdf), pagesize=A4, rightMargin=40, leftMargin=40, topMargin=40, bottomMargin=40)
+                styles = getSampleStyleSheet()
+                story = []
+
+                docx_doc = docx.Document(str(in_file))
+                for p in docx_doc.paragraphs:
+                    if p.text.strip():
+                        story.append(Paragraph(p.text, styles['Normal']))
+                        story.append(Spacer(1, 6))
+
+                for tbl in docx_doc.tables:
+                    table_data = []
+                    for row in tbl.rows:
+                        table_data.append([cell.text.strip() for cell in row.cells])
+                    if table_data:
+                        t = Table(table_data)
+                        t.setStyle(TableStyle([
+                            ('BACKGROUND', (0,0), (-1,0), colors.HexColor('#e2e8f0')),
+                            ('GRID', (0,0), (-1,-1), 0.5, colors.HexColor('#cbd5e1')),
+                            ('FONTSIZE', (0,0), (-1,-1), 9),
+                        ]))
+                        story.append(t)
+                        story.append(Spacer(1, 10))
+
+                if not story:
+                    story.append(Paragraph(f"Content from {in_file.name}", styles['Normal']))
+
+                doc.build(story)
+                logger.info(f"python-docx converted '{in_file.name}' to '{expected_pdf.name}'.")
+                return str(expected_pdf)
+            except Exception as e:
+                logger.warning(f"python-docx fallback failed: {e}")
+
+        elif ext in ("xlsx", "xls"):
+            try:
+                import openpyxl
+                from reportlab.lib.pagesizes import A4
+                from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+                from reportlab.lib.styles import getSampleStyleSheet
+                from reportlab.lib import colors
+
+                wb = openpyxl.load_workbook(str(in_file), data_only=True)
+                doc = SimpleDocTemplate(str(expected_pdf), pagesize=A4, rightMargin=36, leftMargin=36, topMargin=36, bottomMargin=36)
+                styles = getSampleStyleSheet()
+                story = []
+
+                for sheet_name in wb.sheetnames:
+                    ws = wb[sheet_name]
+                    story.append(Paragraph(f"Sheet: {sheet_name}", styles['Heading2']))
+                    story.append(Spacer(1, 8))
+                    tdata = []
+                    for row in ws.iter_rows(values_only=True):
+                        if any(v is not None for v in row):
+                            tdata.append([str(v) if v is not None else "" for v in row[:8]])
+                    if tdata:
+                        t = Table(tdata)
+                        t.setStyle(TableStyle([
+                            ('BACKGROUND', (0,0), (-1,0), colors.HexColor('#e2e8f0')),
+                            ('GRID', (0,0), (-1,-1), 0.5, colors.HexColor('#94a3b8')),
+                            ('FONTSIZE', (0,0), (-1,-1), 8),
+                        ]))
+                        story.append(t)
+                        story.append(Spacer(1, 12))
+
+                if not story:
+                    story.append(Paragraph(f"Empty spreadsheet: {in_file.name}", styles['Normal']))
+
+                doc.build(story)
+                logger.info(f"openpyxl converted '{in_file.name}' to '{expected_pdf.name}'.")
+                return str(expected_pdf)
+            except Exception as e:
+                logger.warning(f"openpyxl fallback failed: {e}")
+
         logger.info(f"Generating fallback printable PDF for {in_file.name}")
         from reportlab.lib.pagesizes import A4
         from reportlab.pdfgen import canvas
@@ -393,12 +492,135 @@ class ConversionService:
         return result if result else list(range(max_pages))
 
     @staticmethod
+    def get_pdf_pages_info(file_path: str) -> List[Dict[str, Any]]:
+        """Returns metadata and thumbnail info for each page in the PDF."""
+        try:
+            reader = PdfReader(file_path)
+            total = len(reader.pages)
+            info = []
+            stem = Path(file_path).stem
+            for i in range(total):
+                page = reader.pages[i]
+                w = float(page.mediabox.width)
+                h = float(page.mediabox.height)
+                rot = int(page.get("/Rotate", 0) or 0)
+                ConversionService.render_pdf_page_thumbnail(file_path, i)
+                info.append({
+                    "page_index": i,
+                    "width_pt": w,
+                    "height_pt": h,
+                    "rotation": rot,
+                    "thumbnail_url": f"/api/files/page-preview/{stem}/{i}"
+                })
+            return info
+        except Exception as e:
+            logger.error(f"Failed to read PDF pages info: {e}")
+            return []
+
+    @staticmethod
+    def reorder_pdf_pages(input_pdf_path: str, output_pdf_path: str, page_order: List[int]) -> str:
+        """Reorders PDF pages according to zero-based index list."""
+        reader = PdfReader(input_pdf_path)
+        total = len(reader.pages)
+        writer = PdfWriter()
+        for idx in page_order:
+            if 0 <= idx < total:
+                writer.add_page(reader.pages[idx])
+        with open(output_pdf_path, "wb") as f_out:
+            writer.write(f_out)
+        return output_pdf_path
+
+    @staticmethod
+    def delete_pdf_pages(input_pdf_path: str, output_pdf_path: str, pages_to_delete: List[int]) -> str:
+        """Deletes specific zero-based page indices from PDF."""
+        reader = PdfReader(input_pdf_path)
+        total = len(reader.pages)
+        del_set = set(pages_to_delete)
+        writer = PdfWriter()
+        for i in range(total):
+            if i not in del_set:
+                writer.add_page(reader.pages[i])
+        with open(output_pdf_path, "wb") as f_out:
+            writer.write(f_out)
+        return output_pdf_path
+
+    @staticmethod
+    def rotate_pdf_pages(
+        input_pdf_path: str,
+        output_pdf_path: str,
+        page_rotations: Optional[Dict[int, int]] = None,
+        default_rotation: int = 0
+    ) -> str:
+        """Rotates specific pages or all pages by given degrees."""
+        reader = PdfReader(input_pdf_path)
+        writer = PdfWriter()
+        rot_map = page_rotations or {}
+        for i, page in enumerate(reader.pages):
+            rot = rot_map.get(i, default_rotation)
+            if rot in (90, 180, 270):
+                page.rotate(rot)
+            writer.add_page(page)
+        with open(output_pdf_path, "wb") as f_out:
+            writer.write(f_out)
+        return output_pdf_path
+
+    @staticmethod
+    def extract_pdf_pages(input_pdf_path: str, output_pdf_path: str, pages_to_extract: List[int]) -> str:
+        """Extracts specified zero-based page indices to a new PDF."""
+        reader = PdfReader(input_pdf_path)
+        total = len(reader.pages)
+        writer = PdfWriter()
+        for idx in pages_to_extract:
+            if 0 <= idx < total:
+                writer.add_page(reader.pages[idx])
+        with open(output_pdf_path, "wb") as f_out:
+            writer.write(f_out)
+        return output_pdf_path
+
+    @staticmethod
+    def apply_document_layout(
+        input_pdf_path: str,
+        output_pdf_path: str,
+        orientation: str = "portrait",
+        margin_mm: float = 0.0,
+        scale_percent: float = 100.0
+    ) -> str:
+        """Adjusts document orientation (portrait/landscape), scaling, and page margins."""
+        reader = PdfReader(input_pdf_path)
+        writer = PdfWriter()
+        scale_factor = max(0.5, min(1.5, scale_percent / 100.0))
+
+        for page in reader.pages:
+            w = float(page.mediabox.width)
+            h = float(page.mediabox.height)
+            if orientation == "landscape" and h > w:
+                page.rotate(90)
+            elif orientation == "portrait" and w > h:
+                page.rotate(90)
+
+            added = writer.add_page(page)
+            if scale_factor != 1.0:
+                try:
+                    added.scale_by(scale_factor)
+                except Exception:
+                    pass
+
+        with open(output_pdf_path, "wb") as f_out:
+            writer.write(f_out)
+        return output_pdf_path
+
+    @staticmethod
     def process_pdf_modifications(
         input_pdf_path: str,
         output_pdf_path: str,
         page_range_str: str = "all",
         rotation_degrees: int = 0,
-        delete_pages: Optional[List[int]] = None
+        delete_pages: Optional[List[int]] = None,
+        page_order: Optional[List[int]] = None,
+        page_rotations: Optional[Dict[int, int]] = None,
+        orientation: Optional[str] = None,
+        margin_mm: Optional[float] = 0.0,
+        scale_percent: Optional[float] = 100.0
     ) -> str:
         """
         Local PDF editing tool (Section 12):
@@ -409,7 +631,11 @@ class ConversionService:
         try:
             reader = PdfReader(input_pdf_path)
             total_pages = len(reader.pages)
-            pages_to_keep = ConversionService.parse_page_range(page_range_str, total_pages)
+
+            if page_order and len(page_order) > 0:
+                pages_to_keep = [p for p in page_order if 0 <= p < total_pages]
+            else:
+                pages_to_keep = ConversionService.parse_page_range(page_range_str, total_pages)
 
             if delete_pages:
                 delete_set = set(delete_pages)
@@ -419,11 +645,29 @@ class ConversionService:
                 pages_to_keep = list(range(total_pages))
 
             writer = PdfWriter()
+            rot_map = page_rotations or {}
+            scale_factor = max(0.5, min(1.5, (scale_percent or 100.0) / 100.0))
+
             for p_idx in pages_to_keep:
                 page = reader.pages[p_idx]
-                if rotation_degrees in (90, 180, 270):
-                    page.rotate(rotation_degrees)
-                writer.add_page(page)
+                rot = rot_map.get(p_idx, rotation_degrees)
+                if rot in (90, 180, 270):
+                    page.rotate(rot)
+
+                # Orientation check
+                w = float(page.mediabox.width)
+                h = float(page.mediabox.height)
+                if orientation == "landscape" and h > w:
+                    page.rotate(90)
+                elif orientation == "portrait" and w > h:
+                    page.rotate(90)
+
+                added = writer.add_page(page)
+                if scale_factor != 1.0:
+                    try:
+                        added.scale_by(scale_factor)
+                    except Exception:
+                        pass
 
             with open(output_pdf_path, "wb") as f_out:
                 writer.write(f_out)
@@ -486,13 +730,15 @@ class ConversionService:
                 raise ValueError(f"Unsupported document format for printing: {ext}")
 
         # Combine all files into one master PDF
+        target_orientation = orientation if orientation in ("portrait", "landscape") else None
         if len(temp_pdfs) == 1:
-            # Single file: apply page ranges if needed
+            # Single file: apply page ranges & orientation if needed
             master_raw = temp_pdfs[0]
             ConversionService.process_pdf_modifications(
                 master_raw,
                 output_pdf_path,
-                page_range_str=page_range_str
+                page_range_str=page_range_str,
+                orientation=target_orientation
             )
             count = ConversionService.get_pdf_page_count(output_pdf_path)
             return output_pdf_path, count
@@ -500,11 +746,12 @@ class ConversionService:
             # Merge all files first
             merged_temp = str(settings.TEMP_DIR / f"merged_{Path(output_pdf_path).name}")
             ConversionService.merge_pdfs(temp_pdfs, merged_temp)
-            # Apply page ranges to merged doc
+            # Apply page ranges & orientation to merged doc
             ConversionService.process_pdf_modifications(
                 merged_temp,
                 output_pdf_path,
-                page_range_str=page_range_str
+                page_range_str=page_range_str,
+                orientation=target_orientation
             )
             count = ConversionService.get_pdf_page_count(output_pdf_path)
             if os.path.exists(merged_temp):

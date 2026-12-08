@@ -3,9 +3,9 @@ import math
 import logging
 from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
-from PIL import Image, ImageOps, ImageDraw
+from PIL import Image, ImageOps, ImageDraw, ImageEnhance
 from app.core.config import settings
-from app.schemas.schemas import CollageConfigInput, CollagePageInput, CollageSlotInput
+from app.schemas.schemas import CollageConfigInput, CollagePageInput, CollageSlotInput, CollageCropInput
 
 logger = logging.getLogger("xeroxgo.collage")
 
@@ -130,6 +130,20 @@ class CollageService:
                         bottom = max(top + 1, min(bottom, ih))
                         img = img.crop((left, top, right, bottom))
 
+                    # 3. Brightness, Contrast and Grayscale
+                    brightness_val = getattr(slot, 'brightness', 0.0) or 0.0
+                    if brightness_val != 0.0:
+                        b_factor = max(0.1, min(2.5, 1.0 + (brightness_val / 100.0)))
+                        img = ImageEnhance.Brightness(img).enhance(b_factor)
+
+                    contrast_val = getattr(slot, 'contrast', 0.0) or 0.0
+                    if contrast_val != 0.0:
+                        c_factor = max(0.1, min(2.5, 1.0 + (contrast_val / 100.0)))
+                        img = ImageEnhance.Contrast(img).enhance(c_factor)
+
+                    if getattr(slot, 'grayscale', False):
+                        img = ImageOps.grayscale(img).convert("RGB")
+
                     img_w, img_h = img.size
                     orig_ratio = img_w / img_h
 
@@ -200,6 +214,18 @@ class CollageService:
                     # Paste strictly within cell boundaries
                     canvas.paste(final_img, (paste_x, paste_y))
 
+                    # 5. Draw border if specified
+                    border_w_mm = getattr(slot, 'border_width_mm', 0.0) or 0.0
+                    if border_w_mm > 0:
+                        border_px = max(1, int(round(border_w_mm * MM_TO_PIXELS)))
+                        b_col_name = (getattr(slot, 'border_color', 'black') or 'black').lower()
+                        b_color = (0, 0, 0) if b_col_name == 'black' else (255, 255, 255) if b_col_name == 'white' else (148, 163, 184)
+                        draw.rectangle(
+                            [paste_x, paste_y, paste_x + final_img.width, paste_y + final_img.height],
+                            outline=b_color,
+                            width=border_px
+                        )
+
                 except Exception as e:
                     logger.error(f"Error rendering collage slot {slot_index}: {e}")
 
@@ -247,3 +273,142 @@ class CollageService:
         )
 
         return output_pdf_path, len(rendered_images)
+
+    @classmethod
+    def generate_passport_pdf(
+        cls,
+        img_path: str,
+        output_pdf_path: str,
+        width_mm: float = 35.0,
+        height_mm: float = 45.0,
+        copies_count: int = 6,
+        crop: Optional[CollageCropInput] = None,
+        rotation: int = 0,
+        brightness: float = 0.0,
+        contrast: float = 0.0,
+        grayscale: bool = False,
+        show_cut_guides: bool = True
+    ) -> Tuple[str, int]:
+        """
+        Renders passport photo grid (2 columns x 3 rows = max 6 photos per A4 page).
+        Supports standard presets (35x45mm, 2x2in 50.8x50.8mm, or custom dimensions).
+        Paginates into multiple A4 pages when copies > 6.
+        Adds cut lines and HP Smart Tank 585 compliance verification advisory.
+        """
+        total_pages = max(1, math.ceil(copies_count / SLOTS_PER_PAGE))
+        rendered_pages: List[Image.Image] = []
+
+        # Target dimensions in px at 300 DPI
+        target_w_px = int(round(width_mm * MM_TO_PIXELS))
+        target_h_px = int(round(height_mm * MM_TO_PIXELS))
+
+        remaining_copies = copies_count
+
+        for p in range(total_pages):
+            page_canvas = Image.new("RGB", (A4_WIDTH_PX, A4_HEIGHT_PX), (255, 255, 255))
+            draw = ImageDraw.Draw(page_canvas)
+
+            # Center a 2x3 grid on A4
+            spacing_px = int(round(12 * MM_TO_PIXELS))  # 12mm spacing between passport photos
+            grid_total_w = (GRID_COLS * target_w_px) + ((GRID_COLS - 1) * spacing_px)
+            grid_total_h = (GRID_ROWS * target_h_px) + ((GRID_ROWS - 1) * spacing_px)
+
+            start_x = max(0, (A4_WIDTH_PX - grid_total_w) // 2)
+            start_y = max(0, (A4_HEIGHT_PX - grid_total_h) // 2)
+
+            copies_on_this_page = min(SLOTS_PER_PAGE, remaining_copies)
+
+            for slot_idx in range(copies_on_this_page):
+                row = slot_idx // GRID_COLS
+                col = slot_idx % GRID_COLS
+
+                px = start_x + col * (target_w_px + spacing_px)
+                py = start_y + row * (target_h_px + spacing_px)
+
+                # Process photo
+                try:
+                    img = Image.open(img_path)
+                    img = ImageOps.exif_transpose(img)
+
+                    if rotation != 0:
+                        img = img.rotate(-rotation, expand=True)
+
+                    if crop and crop.width > 0 and crop.height > 0:
+                        iw, ih = img.size
+                        left = int((crop.x / 100.0) * iw)
+                        top = int((crop.y / 100.0) * ih)
+                        right = int(left + (crop.width / 100.0) * iw)
+                        bottom = int(top + (crop.height / 100.0) * ih)
+                        left = max(0, min(left, iw - 1))
+                        top = max(0, min(top, ih - 1))
+                        right = max(left + 1, min(right, iw))
+                        bottom = max(top + 1, min(bottom, ih))
+                        img = img.crop((left, top, right, bottom))
+
+                    if brightness != 0.0:
+                        b_factor = max(0.1, min(2.5, 1.0 + (brightness / 100.0)))
+                        img = ImageEnhance.Brightness(img).enhance(b_factor)
+
+                    if contrast != 0.0:
+                        c_factor = max(0.1, min(2.5, 1.0 + (contrast / 100.0)))
+                        img = ImageEnhance.Contrast(img).enhance(c_factor)
+
+                    if grayscale:
+                        img = ImageOps.grayscale(img).convert("RGB")
+
+                    # Center crop to exact passport aspect ratio
+                    orig_ratio = img.width / img.height
+                    req_ratio = target_w_px / target_h_px
+                    if orig_ratio > req_ratio:
+                        new_h = target_h_px
+                        new_w = int(round(target_h_px * orig_ratio))
+                    else:
+                        new_w = target_w_px
+                        new_h = int(round(target_w_px / orig_ratio))
+
+                    resized = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+                    crop_x = (new_w - target_w_px) // 2
+                    crop_y = (new_h - target_h_px) // 2
+                    final_photo = resized.crop((crop_x, crop_y, crop_x + target_w_px, crop_y + target_h_px))
+
+                    if final_photo.mode != "RGB":
+                        final_photo = final_photo.convert("RGB")
+
+                    page_canvas.paste(final_photo, (px, py))
+
+                    # Cut guides
+                    if show_cut_guides:
+                        cut_col = (203, 213, 225)
+                        tick = int(round(3 * MM_TO_PIXELS))
+                        draw.line([(px - tick, py), (px + target_w_px + tick, py)], fill=cut_col, width=1)
+                        draw.line([(px - tick, py + target_h_px), (px + target_w_px + tick, py + target_h_px)], fill=cut_col, width=1)
+                        draw.line([(px, py - tick), (px, py + target_h_px + tick)], fill=cut_col, width=1)
+                        draw.line([(px + target_w_px, py - tick), (px + target_w_px, py + target_h_px + tick)], fill=cut_col, width=1)
+
+                except Exception as e:
+                    logger.error(f"Error rendering passport slot: {e}")
+
+            remaining_copies -= copies_on_this_page
+
+            # Bottom Advisory
+            advisory_text = f"Passport Photo Print ({width_mm:.0f}×{height_mm:.0f} mm) • HP Smart Tank 585 • Page {p+1} of {total_pages}"
+            draw.text((start_x, A4_HEIGHT_PX - int(round(15 * MM_TO_PIXELS))), advisory_text, fill=(148, 163, 184))
+
+            rendered_pages.append(page_canvas)
+
+        if not rendered_pages:
+            blank = Image.new("RGB", (A4_WIDTH_PX, A4_HEIGHT_PX), (255, 255, 255))
+            rendered_pages.append(blank)
+
+        first_p = rendered_pages[0]
+        rest = rendered_pages[1:] if len(rendered_pages) > 1 else []
+        first_p.save(
+            output_pdf_path,
+            "PDF",
+            resolution=300.0,
+            save_all=True,
+            append_images=rest,
+            quality=95
+        )
+
+        return output_pdf_path, len(rendered_pages)

@@ -46,13 +46,76 @@ class DocumentConvertResponse(BaseModel):
     page_count: int
     preview_url: str
 
-# Collage Editor Schemas
+class DocumentEditRequest(BaseModel):
+    file_id: str
+    action: Optional[str] = "modify"  # "reorder", "delete", "rotate", "extract", "layout", "modify"
+    page_order: Optional[List[int]] = None  # e.g. [2, 0, 1]
+    delete_pages: Optional[List[int]] = None  # e.g. [1]
+    page_rotations: Optional[Dict[str, int]] = None  # e.g. {"0": 90, "1": 180}
+    rotation: Optional[int] = 0
+    extract_pages: Optional[List[int]] = None
+    page_range: Optional[str] = "all"
+    orientation: Optional[str] = "portrait"
+    margin_mm: Optional[float] = 0.0
+    scaling: Optional[str] = "fit"
+    scale_percent: Optional[float] = 100.0
+
+class DocumentMergeRequest(BaseModel):
+    session_token: str
+    file_ids: List[str]
+
+class DocumentPageInfo(BaseModel):
+    page_index: int
+    width_pt: float
+    height_pt: float
+    rotation: int
+    thumbnail_url: str
+
+class DocumentPagesResponse(BaseModel):
+    file_id: str
+    total_pages: int
+    pages: List[DocumentPageInfo]
+
 class CollageCropInput(BaseModel):
     x: float = 0.0
     y: float = 0.0
     width: float = 100.0
     height: float = 100.0
 
+class ImageEditRequest(BaseModel):
+    file_id: str
+    custom_width_mm: Optional[float] = None
+    custom_height_mm: Optional[float] = None
+    unit: str = "mm"  # mm, cm, in
+    crop: Optional[CollageCropInput] = None
+    rotation: int = 0
+    brightness: float = 0.0  # -100 to 100
+    contrast: float = 0.0    # -100 to 100
+    grayscale: bool = False
+    border_width_mm: float = 0.0
+    border_color: str = "black"
+    fit_mode: str = "fit"  # fit, fill, custom_size
+    offset_x_mm: float = 0.0
+    offset_y_mm: float = 0.0
+
+class PassportPhotoRequest(BaseModel):
+    file_id: str
+    preset: str = "35x45"  # "35x45", "2x2", "custom"
+    custom_width_mm: Optional[float] = 35.0
+    custom_height_mm: Optional[float] = 45.0
+    copies_count: int = 6
+    crop: Optional[CollageCropInput] = None
+    rotation: int = 0
+    brightness: float = 0.0
+    contrast: float = 0.0
+    grayscale: bool = False
+    show_cut_guides: bool = True
+
+class ImageDuplicateRequest(BaseModel):
+    session_token: str
+    file_id: str
+
+# Collage Editor Schemas
 class CollageSlotInput(BaseModel):
     slot_index: int = Field(..., ge=0, le=5)  # 2 columns x 3 rows = max 6 slots per page
     order_file_id: str
@@ -66,6 +129,11 @@ class CollageSlotInput(BaseModel):
     lock_aspect_ratio: bool = True
     offset_x_mm: float = 0.0
     offset_y_mm: float = 0.0
+    brightness: float = 0.0
+    contrast: float = 0.0
+    grayscale: bool = False
+    border_width_mm: float = 0.0
+    border_color: str = "black"
 
 class CollagePageInput(BaseModel):
     page_number: int

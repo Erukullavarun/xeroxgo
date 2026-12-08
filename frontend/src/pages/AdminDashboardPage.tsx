@@ -50,7 +50,8 @@ export const AdminDashboardPage: React.FC = () => {
       if (res.ok) {
         alert('Test print page sent to HP Smart Tank 585. Please check the output tray.');
       } else {
-        alert('Failed to trigger test print.');
+        const errData = await res.json().catch(() => ({ detail: 'Failed to trigger test print.' }));
+        alert(errData.detail || 'Failed to trigger test print.');
       }
     } catch {
       alert('Error triggering test print.');

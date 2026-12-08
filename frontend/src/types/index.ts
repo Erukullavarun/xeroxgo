@@ -7,7 +7,7 @@ export type SupportedPaperSize = 'A4' | 'A6' | 'B5' | 'Letter' | 'Legal' | '4x6 
 export type Orientation = 'portrait' | 'landscape' | 'auto';
 export type ColorMode = 'monochrome' | 'grayscale' | 'color';
 export type PrintQuality = 'draft' | 'normal' | 'high';
-export type PrintMode = 'standard' | 'collage';
+export type PrintMode = 'standard' | 'collage' | 'passport';
 
 export type OrderStatus =
   | 'queued'
@@ -104,12 +104,68 @@ export interface CollageConfig {
 
 export interface CostEstimate {
   preview_url: string;
+  preview_pages?: string[];
+  paper_dimensions?: string;
   total_pages: number;
   estimated_sheets: number;
   copies: number;
   total_amount: number;
   color_mode: string;
   paper_size: string;
+  quality?: string;
+  orientation?: string;
+}
+
+export interface DocumentPageItem {
+  page_index: number;
+  width_pt: number;
+  height_pt: number;
+  rotation: number;
+  thumbnail_url: string;
+}
+
+export interface DocumentEditPayload {
+  file_id: string;
+  action?: string;
+  page_order?: number[];
+  delete_pages?: number[];
+  page_rotations?: Record<string, number>;
+  rotation?: number;
+  extract_pages?: number[];
+  page_range?: string;
+  orientation?: string;
+  margin_mm?: number;
+  scaling?: string;
+  scale_percent?: number;
+}
+
+export interface ImageEditPayload {
+  file_id: string;
+  custom_width_mm?: number;
+  custom_height_mm?: number;
+  unit?: 'mm' | 'cm' | 'in';
+  crop?: CollageCropData;
+  rotation?: number;
+  brightness?: number;
+  contrast?: number;
+  grayscale?: boolean;
+  border_width_mm?: number;
+  border_color?: string;
+  fit_mode?: string;
+}
+
+export interface PassportPhotoPayload {
+  file_id: string;
+  preset: '35x45' | '2x2' | 'custom';
+  custom_width_mm?: number;
+  custom_height_mm?: number;
+  copies_count: number;
+  crop?: CollageCropData;
+  rotation?: number;
+  brightness?: number;
+  contrast?: number;
+  grayscale?: boolean;
+  show_cut_guides?: boolean;
 }
 
 export interface OrderTracking {

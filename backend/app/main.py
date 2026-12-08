@@ -51,10 +51,11 @@ app = FastAPI(
     redoc_url=None
 )
 
-# CORS Middleware (Local Network Router & Localhost)
+# CORS Middleware (Local Network Router, Localhost, & Tunnels)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS or ["*"],
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?$|^https://[a-z0-9-]+\.(loca\.lt|trycloudflare\.com|onrender\.com)$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -70,6 +71,20 @@ async def add_security_headers(request: Request, call_next):
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["Permissions-Policy"] = "geolocation=(), microphone=()"
     return response
+
+# Captive Portal Mobile Auto-Detection & Redirection (Android, iOS, Windows)
+@app.get("/generate_204")
+@app.get("/gen_204")
+@app.get("/hotspot-detect.html")
+@app.get("/ncsi.txt")
+@app.get("/connecttest.txt")
+async def captive_portal_redirect(request: Request):
+    """
+    Redirects connecting Android, iPhone and Windows mobile devices straight to XeroxGo printing homepage.
+    """
+    host = request.headers.get("host") or f"{settings.SERVER_IP}:{settings.SERVER_PORT}"
+    from fastapi.responses import RedirectResponse
+    return RedirectResponse(url=f"http://{host}/", status_code=302)
 
 # Mount API Router under /api
 app.include_router(api_router, prefix=settings.API_PREFIX)

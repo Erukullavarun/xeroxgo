@@ -49,6 +49,52 @@ def test_page_range_parsing():
     assert pages_custom == [0, 1, 2, 4]
     print("[PASS] Page range parsing ('all', 'odd', 'even', '1-3, 5') verified.")
 
+def test_pdf_merge_reorder_delete_rotate():
+    # Create two sample PDFs
+    txt1 = settings.TEMP_DIR / "doc1.txt"
+    txt1.write_text("Document 1 Page content", encoding="utf-8")
+    pdf1 = settings.TEMP_DIR / "doc1.pdf"
+    ConversionService.convert_text_to_pdf(str(txt1), str(pdf1))
+
+    txt2 = settings.TEMP_DIR / "doc2.txt"
+    txt2.write_text("Document 2 Page content", encoding="utf-8")
+    pdf2 = settings.TEMP_DIR / "doc2.pdf"
+    ConversionService.convert_text_to_pdf(str(txt2), str(pdf2))
+
+    # Test Merge
+    merged = settings.TEMP_DIR / "merged_test.pdf"
+    ConversionService.merge_pdfs([str(pdf1), str(pdf2)], str(merged))
+    assert merged.exists()
+    assert ConversionService.get_pdf_page_count(str(merged)) == 2
+    print("[PASS] PDF Merge verified (2 pages).")
+
+    # Test Reorder
+    reordered = settings.TEMP_DIR / "reordered_test.pdf"
+    ConversionService.reorder_pdf_pages(str(merged), str(reordered), [1, 0])
+    assert reordered.exists()
+    assert ConversionService.get_pdf_page_count(str(reordered)) == 2
+    print("[PASS] PDF Reorder verified ([1, 0]).")
+
+    # Test Delete
+    deleted = settings.TEMP_DIR / "deleted_test.pdf"
+    ConversionService.delete_pdf_pages(str(merged), str(deleted), [0])
+    assert deleted.exists()
+    assert ConversionService.get_pdf_page_count(str(deleted)) == 1
+    print("[PASS] PDF Delete page verified (remaining 1 page).")
+
+    # Test Rotate
+    rotated = settings.TEMP_DIR / "rotated_test.pdf"
+    ConversionService.rotate_pdf_pages(str(merged), str(rotated), default_rotation=90)
+    assert rotated.exists()
+    assert ConversionService.get_pdf_page_count(str(rotated)) == 2
+    print("[PASS] PDF Rotate 90 degrees verified.")
+
+    # Test Pages Info
+    pages_info = ConversionService.get_pdf_pages_info(str(merged))
+    assert len(pages_info) == 2
+    assert pages_info[0]["page_index"] == 0
+    print("[PASS] PDF get_pdf_pages_info verified.")
+
 if __name__ == "__main__":
     test_file_safety_checks()
     test_text_to_pdf_and_page_count()

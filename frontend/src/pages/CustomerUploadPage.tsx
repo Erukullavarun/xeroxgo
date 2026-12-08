@@ -21,7 +21,7 @@ import { TokenDisplay } from '../components/TokenDisplay';
 import { DocumentScanner } from '../components/DocumentScanner';
 import {
   getSession, uploadDocument, deleteDocument, generateLivePreview,
-  submitPrintOrder, getQueueStatus, getPrinterStatus, getOrderStatus, cancelOrder
+  submitPrintOrder, getQueueStatus, getPrinterStatus, getOrderStatus, cancelOrder, editImage
 } from '../services/api';
 
 export const CustomerUploadPage: React.FC = () => {
@@ -90,20 +90,17 @@ export const CustomerUploadPage: React.FC = () => {
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
-  // 1. Initial Telemetry & Session Fetch
-  const loadSystemState = async () => {
+  const sessionInitializedRef = useRef<boolean>(false);
+
+  // 1. Initial Telemetry & Session Fetch (create session once, poll printer/queue)
+  const pollPrinterAndQueue = async () => {
     try {
-      const savedToken = localStorage.getItem('xeroxgo_session_token') || undefined;
-      const sess = await getSession(savedToken);
-      setSession(sess);
-      localStorage.setItem('xeroxgo_session_token', sess.session_token);
-
-      const pStat = await getPrinterStatus().catch(() => null);
-      if (pStat) setPrinterStatus(pStat);
-
-      const qStat = await getQueueStatus().catch(() => ({ active_queue_length: 0 }));
+      const [pStat, qStat] = await Promise.all([
+        getPrinterStatus(),
+        getQueueStatus().catch(() => ({ active_queue_length: 0 }))
+      ]);
+      setPrinterStatus(pStat);
       setActiveQueueLength(qStat.active_queue_length);
-
       setIsServerDisconnected(false);
     } catch {
       setIsServerDisconnected(true);
@@ -111,9 +108,35 @@ export const CustomerUploadPage: React.FC = () => {
   };
 
   useEffect(() => {
-    loadSystemState();
-    const interval = setInterval(loadSystemState, 8000);
-    return () => clearInterval(interval);
+    let active = true;
+    const initSession = async () => {
+      if (sessionInitializedRef.current) return;
+      sessionInitializedRef.current = true;
+      try {
+        const savedToken = localStorage.getItem('xeroxgo_session_token') || undefined;
+        const sess = await getSession(savedToken);
+        if (!active) return;
+        setSession(sess);
+        localStorage.setItem('xeroxgo_session_token', sess.session_token);
+        await pollPrinterAndQueue();
+      } catch {
+        sessionInitializedRef.current = false;
+        if (active) setIsServerDisconnected(true);
+      }
+    };
+
+    initSession();
+    const interval = setInterval(() => {
+      if (!sessionInitializedRef.current) {
+        initSession();
+      } else {
+        pollPrinterAndQueue();
+      }
+    }, 8000);
+    return () => {
+      active = false;
+      clearInterval(interval);
+    };
   }, []);
 
   // Poll order tracking if active order is present
@@ -176,12 +199,19 @@ export const CustomerUploadPage: React.FC = () => {
 
   // Open Live Print Preview
   const handleOpenPreview = async () => {
-    if (!session || files.length === 0) return;
+    if (!session) {
+      setSubmitError('Session not ready. Check connection to XeroxGo server.');
+      return;
+    }
+    const fileIds = files.map((f) => f.id).filter(Boolean);
+    if (fileIds.length === 0) {
+      setSubmitError('Please upload at least one valid file first.');
+      return;
+    }
     setIsPreviewLoading(true);
     setSubmitError(null);
 
     try {
-      const fileIds = files.map((f) => f.id);
       const estimate = await generateLivePreview(
         session.session_token,
         fileIds,
@@ -200,12 +230,16 @@ export const CustomerUploadPage: React.FC = () => {
 
   // Confirm and Submit Order (Strictly Zero Admin Approval Required)
   const handleConfirmPrint = async () => {
-    if (!session || files.length === 0) return;
+    if (!session) {
+      setSubmitError('Session expired. Refreshing connection...');
+      return;
+    }
+    const fileIds = files.map((f) => f.id).filter(Boolean);
+    if (fileIds.length === 0) return;
     setIsSubmitting(true);
     setSubmitError(null);
 
     try {
-      const fileIds = files.map((f) => f.id);
       const res = await submitPrintOrder(
         session.session_token,
         fileIds,
@@ -510,6 +544,22 @@ export const CustomerUploadPage: React.FC = () => {
                 files={files}
                 onRemoveFile={handleRemoveFile}
                 onEditImage={(id) => setEditingFileId(id)}
+                onMoveUp={(idx) => {
+                  if (idx <= 0) return;
+                  setFiles((prev) => {
+                    const copy = [...prev];
+                    [copy[idx - 1], copy[idx]] = [copy[idx], copy[idx - 1]];
+                    return copy;
+                  });
+                }}
+                onMoveDown={(idx) => {
+                  if (idx >= files.length - 1) return;
+                  setFiles((prev) => {
+                    const copy = [...prev];
+                    [copy[idx + 1], copy[idx]] = [copy[idx], copy[idx + 1]];
+                    return copy;
+                  });
+                }}
               />
             )}
 
@@ -548,6 +598,7 @@ export const CustomerUploadPage: React.FC = () => {
         preferences={preferences}
         printMode={activeWorkflow === 'collage' ? 'collage' : 'standard'}
         lang={lang}
+        error={submitError}
       />
 
       {/* 5. Document Scanner Modal */}
@@ -565,12 +616,31 @@ export const CustomerUploadPage: React.FC = () => {
       )}
 
       {/* 6. Individual Image Resize Editor Modal */}
-      {editingFileId && (
+      {editingFileId && files.find((f) => f.id === editingFileId) && (
         <ImageResizeEditor
           file={files.find((f) => f.id === editingFileId)!}
           isCollageMode={activeWorkflow === 'collage'}
           lang={lang}
-          onApply={() => setEditingFileId(null)}
+          onApply={async (updatedSlot: any) => {
+            try {
+              await editImage({
+                file_id: editingFileId,
+                custom_width_mm: updatedSlot.custom_width_mm,
+                custom_height_mm: updatedSlot.custom_height_mm,
+                unit: 'mm',
+                rotation: updatedSlot.rotation || 0,
+                brightness: updatedSlot.brightness || 0,
+                contrast: updatedSlot.contrast || 0,
+                grayscale: updatedSlot.grayscale || false,
+                border_width_mm: updatedSlot.border_width_mm || 0,
+                border_color: updatedSlot.border_color || 'black',
+                fit_mode: updatedSlot.fit_mode || 'custom_size'
+              });
+            } catch (err: any) {
+              setSubmitError(err.message || 'Failed to apply image resize.');
+            }
+            setEditingFileId(null);
+          }}
           onClose={() => setEditingFileId(null)}
         />
       )}

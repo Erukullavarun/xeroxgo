@@ -66,9 +66,9 @@ export const TvDisplayPage: React.FC = () => {
         <div className="flex items-center space-x-6">
           <div className="text-right">
             <p className="text-2xl font-mono font-bold tracking-wider">{currentTime}</p>
-            <div className="flex items-center space-x-1.5 justify-end text-xs text-emerald-400">
-              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-              <span>Printer: {printer?.state || 'Available'}</span>
+            <div className={`flex items-center space-x-1.5 justify-end text-xs ${printer?.is_online === false ? 'text-rose-400' : 'text-emerald-400'}`}>
+              <span className={`w-2 h-2 rounded-full ${printer?.is_online === false ? 'bg-rose-500' : 'bg-emerald-500 animate-pulse'}`}></span>
+              <span>Printer: {printer?.state || 'Checking...'}</span>
             </div>
           </div>
 

@@ -1,7 +1,7 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   X, Printer, CheckCircle, AlertCircle, FileText,
-  ChevronLeft, ChevronRight, ZoomIn, ZoomOut, Eye
+  ChevronLeft, ChevronRight, ZoomIn, ZoomOut, Eye, ExternalLink
 } from 'lucide-react';
 import { PrintPreferences, CostEstimate, CollageConfig } from '../types';
 import { Language, translations } from '../utils/translations';
@@ -15,6 +15,7 @@ interface LivePrintPreviewModalProps {
   preferences: PrintPreferences;
   printMode: 'standard' | 'collage';
   lang: Language;
+  error?: string | null;
 }
 
 export const LivePrintPreviewModal: React.FC<LivePrintPreviewModalProps> = ({
@@ -25,12 +26,22 @@ export const LivePrintPreviewModal: React.FC<LivePrintPreviewModalProps> = ({
   estimate,
   preferences,
   printMode,
-  lang
+  lang,
+  error
 }) => {
   const t = translations[lang];
   const [zoom, setZoom] = useState<number>(100);
+  const [pageIdx, setPageIdx] = useState<number>(0);
+
+  useEffect(() => {
+    setPageIdx(0);
+    setZoom(100);
+  }, [estimate?.preview_url]);
 
   if (!isOpen) return null;
+
+  const previewPages = estimate?.preview_pages || [];
+  const hasPageImages = previewPages.length > 0;
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/70 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5">
@@ -54,13 +65,14 @@ export const LivePrintPreviewModal: React.FC<LivePrintPreviewModalProps> = ({
 
         {/* Content Body: Preview on left, Order Specifications on right */}
         <div className="flex-1 overflow-y-auto grid grid-cols-1 md:grid-cols-3 gap-0">
-          {/* PDF Viewer Pane */}
+          {/* PDF / Page Image Viewer Pane */}
           <div className="md:col-span-2 p-4 bg-slate-100 flex flex-col items-center justify-center min-h-[380px] border-b md:border-b-0 md:border-r border-slate-200">
             {estimate?.preview_url ? (
               <div className="w-full h-full flex flex-col items-center">
-                {/* Zoom controls */}
-                <div className="flex items-center space-x-2 mb-2 bg-white px-3 py-1 rounded-full shadow-xs border border-slate-200 text-xs text-slate-600">
+                {/* Zoom & Page controls */}
+                <div className="flex flex-wrap items-center justify-center gap-2 mb-2.5 bg-white px-3 py-1 rounded-full shadow-xs border border-slate-200 text-xs text-slate-600">
                   <button
+                    type="button"
                     onClick={() => setZoom((z) => Math.max(50, z - 25))}
                     className="p-1 hover:text-slate-900"
                     title="Zoom out"
@@ -69,24 +81,72 @@ export const LivePrintPreviewModal: React.FC<LivePrintPreviewModalProps> = ({
                   </button>
                   <span className="font-semibold">{zoom}%</span>
                   <button
+                    type="button"
                     onClick={() => setZoom((z) => Math.min(175, z + 25))}
                     className="p-1 hover:text-slate-900"
                     title="Zoom in"
                   >
                     <ZoomIn className="w-3.5 h-3.5" />
                   </button>
+
+                  {hasPageImages && previewPages.length > 1 && (
+                    <>
+                      <span className="text-slate-300">|</span>
+                      <button
+                        type="button"
+                        onClick={() => setPageIdx((p) => Math.max(0, p - 1))}
+                        disabled={pageIdx === 0}
+                        className="p-1 hover:text-slate-900 disabled:opacity-30"
+                        title="Previous page"
+                      >
+                        <ChevronLeft className="w-3.5 h-3.5" />
+                      </button>
+                      <span className="font-semibold">
+                        Page {pageIdx + 1} / {previewPages.length}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setPageIdx((p) => Math.min(previewPages.length - 1, p + 1))}
+                        disabled={pageIdx >= previewPages.length - 1}
+                        className="p-1 hover:text-slate-900 disabled:opacity-30"
+                        title="Next page"
+                      >
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      </button>
+                    </>
+                  )}
+
+                  <span className="text-slate-300">|</span>
+                  <a
+                    href={estimate.preview_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-blue-700 hover:underline font-medium px-1"
+                  >
+                    <span>PDF</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
                 </div>
 
-                {/* PDF Frame */}
-                <div
-                  className="w-full flex-1 bg-white rounded shadow-md border border-slate-300 overflow-hidden flex items-center justify-center transition-transform"
-                  style={{ transform: `scale(${zoom / 100})`, transformOrigin: 'top center' }}
-                >
-                  <iframe
-                    src={`${estimate.preview_url}#toolbar=0&navpanes=0&scrollbar=0`}
-                    title="Document Print Preview"
-                    className="w-full h-[380px] sm:h-[450px] border-0"
-                  />
+                {/* Page Preview Frame */}
+                <div className="w-full flex-1 bg-white rounded shadow-md border border-slate-300 overflow-auto max-h-[460px] flex items-start justify-center p-2">
+                  {hasPageImages ? (
+                    <img
+                      src={previewPages[pageIdx]}
+                      alt={`Print Preview Page ${pageIdx + 1}`}
+                      className="max-w-full h-auto border border-slate-200 transition-transform"
+                      style={{
+                        width: `${zoom}%`,
+                        filter: preferences.color_mode !== 'color' ? 'grayscale(100%)' : 'none'
+                      }}
+                    />
+                  ) : (
+                    <iframe
+                      src={`${estimate.preview_url}#toolbar=0&navpanes=0&scrollbar=0`}
+                      title="Document Print Preview"
+                      className="w-full h-[380px] sm:h-[450px] border-0"
+                    />
+                  )}
                 </div>
               </div>
             ) : (
@@ -163,6 +223,12 @@ export const LivePrintPreviewModal: React.FC<LivePrintPreviewModalProps> = ({
 
             {/* Print Now CTA */}
             <div className="pt-3 border-t border-slate-200 space-y-2">
+              {error && (
+                <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-[11px] text-rose-700 flex items-start gap-1.5">
+                  <AlertCircle className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />
+                  <span>{error}</span>
+                </div>
+              )}
               <button
                 type="button"
                 onClick={onConfirmPrint}

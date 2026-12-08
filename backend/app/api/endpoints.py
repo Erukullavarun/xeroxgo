@@ -29,7 +29,7 @@ from typing import List, Optional, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Header, Query, status
 from fastapi.responses import FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, update, func
+from sqlalchemy import select, update, func, or_
 from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
@@ -41,6 +41,8 @@ from app.models.models import (
 from app.schemas.schemas import (
     SessionCreateRequest, SessionResponse,
     FileUploadResponse, DocumentConvertRequest, DocumentConvertResponse,
+    DocumentEditRequest, DocumentMergeRequest, DocumentPageInfo, DocumentPagesResponse,
+    ImageEditRequest, PassportPhotoRequest, ImageDuplicateRequest,
     CollageConfigInput, CollageGenerateResponse,
     PrintOrderSubmitRequest, PrintOrderSubmitResponse,
     OrderStatusResponse, QueueStatusResponse, QueueItem,
@@ -317,6 +319,343 @@ async def convert_document(req: DocumentConvertRequest, db: AsyncSession = Depen
         preview_url=f"/api/files/preview/{f.id}"
     )
 
+# Dedicated Page Preview Thumbnail
+@router.get("/files/page-preview/{stem}/{page_num}")
+async def get_page_preview_thumbnail(stem: str, page_num: int):
+    thumb_path = settings.PREVIEWS_DIR / f"{stem}_thumb_p{page_num}.png"
+    if thumb_path.exists():
+        return FileResponse(thumb_path, media_type="image/png")
+    # Check if pdf exists to render it
+    for dir_path in [settings.PREVIEWS_DIR, settings.UPLOAD_DIR]:
+        for candidate in dir_path.glob(f"{stem}*.pdf"):
+            generated = ConversionService.render_pdf_page_thumbnail(str(candidate), page_num)
+            if generated and os.path.exists(generated):
+                return FileResponse(generated, media_type="image/png")
+    raise HTTPException(status_code=404, detail="Page preview not found")
+
+# Visual Document Page Inspection
+@router.get("/documents/{file_id}/pages", response_model=DocumentPagesResponse)
+async def get_document_pages(file_id: str, db: AsyncSession = Depends(get_db)):
+    res = await db.execute(select(OrderFile).filter_by(id=file_id))
+    f = res.scalar_one_or_none()
+    if not f:
+        raise HTTPException(status_code=404, detail="File not found")
+
+    target_pdf = f.converted_pdf_path or f.storage_path
+    if f.file_type != "pdf" and not f.converted_pdf_path:
+        # Convert first if needed
+        if f.file_type in ("jpg", "jpeg", "png", "webp", "heic"):
+            target_pdf = ConversionService.convert_image_to_pdf(f.storage_path)
+        elif f.file_type == "txt":
+            target_pdf = ConversionService.convert_text_to_pdf(f.storage_path)
+        elif f.file_type in ("doc", "docx", "xls", "xlsx", "ppt", "pptx"):
+            target_pdf = ConversionService.convert_office_to_pdf(f.storage_path)
+        f.converted_pdf_path = target_pdf
+        await db.commit()
+
+    pages_info = ConversionService.get_pdf_pages_info(target_pdf)
+    pages_list = [
+        DocumentPageInfo(
+            page_index=p["page_index"],
+            width_pt=p["width_pt"],
+            height_pt=p["height_pt"],
+            rotation=p["rotation"],
+            thumbnail_url=p["thumbnail_url"]
+        )
+        for p in pages_info
+    ]
+
+    return DocumentPagesResponse(
+        file_id=f.id,
+        total_pages=len(pages_list),
+        pages=pages_list
+    )
+
+# Full Mobile Document Editor
+@router.post("/documents/edit", response_model=DocumentConvertResponse)
+async def edit_document(req: DocumentEditRequest, db: AsyncSession = Depends(get_db)):
+    res = await db.execute(select(OrderFile).filter_by(id=req.file_id))
+    f = res.scalar_one_or_none()
+    if not f:
+        raise HTTPException(status_code=404, detail="File not found")
+
+    source_path = f.converted_pdf_path or f.storage_path
+    if f.file_type != "pdf" and not f.converted_pdf_path:
+        if f.file_type in ("jpg", "jpeg", "png", "webp", "heic"):
+            source_path = ConversionService.convert_image_to_pdf(f.storage_path)
+        elif f.file_type == "txt":
+            source_path = ConversionService.convert_text_to_pdf(f.storage_path)
+        elif f.file_type in ("doc", "docx", "xls", "xlsx", "ppt", "pptx"):
+            source_path = ConversionService.convert_office_to_pdf(f.storage_path)
+        f.converted_pdf_path = source_path
+        await db.commit()
+
+    output_pdf = str(settings.PREVIEWS_DIR / f"edited_{uuid.uuid4().hex}_{f.id}.pdf")
+
+    # Parse rotation mapping
+    page_rotations = None
+    if req.page_rotations:
+        page_rotations = {int(k): v for k, v in req.page_rotations.items()}
+
+    out = ConversionService.process_pdf_modifications(
+        input_pdf_path=source_path,
+        output_pdf_path=output_pdf,
+        page_range_str=req.page_range or "all",
+        rotation_degrees=req.rotation or 0,
+        delete_pages=req.delete_pages,
+        page_order=req.page_order or req.extract_pages,
+        page_rotations=page_rotations,
+        orientation=req.orientation,
+        margin_mm=req.margin_mm,
+        scale_percent=req.scale_percent
+    )
+
+    page_count = ConversionService.get_pdf_page_count(out)
+    f.converted_pdf_path = out
+    f.page_count = page_count
+    await db.commit()
+
+    # Re-render initial thumbnail
+    ConversionService.render_pdf_page_thumbnail(out, 0)
+
+    return DocumentConvertResponse(
+        file_id=f.id,
+        converted_pdf_url=f"/api/preview/{f.id}",
+        page_count=page_count,
+        preview_url=f"/api/files/preview/{f.id}"
+    )
+
+# PDF Document Merging
+@router.post("/documents/merge", response_model=FileUploadResponse)
+async def merge_documents(req: DocumentMergeRequest, db: AsyncSession = Depends(get_db)):
+    sess_res = await db.execute(select(CustomerSession).filter_by(session_token=req.session_token))
+    session = sess_res.scalar_one_or_none()
+    if not session or ensure_utc(session.expires_at) <= get_utc_now():
+        raise HTTPException(status_code=401, detail="Session expired or invalid")
+
+    res = await db.execute(select(OrderFile).filter(OrderFile.id.in_(req.file_ids)))
+    files = res.scalars().all()
+    if not files:
+        raise HTTPException(status_code=400, detail="No files found to merge")
+
+    file_order_map = {fid: idx for idx, fid in enumerate(req.file_ids)}
+    sorted_files = sorted(files, key=lambda x: file_order_map.get(x.id, 999))
+
+    temp_pdfs = []
+    for f in sorted_files:
+        src = f.converted_pdf_path or f.storage_path
+        if f.file_type != "pdf" and not f.converted_pdf_path:
+            if f.file_type in ("jpg", "jpeg", "png", "webp", "heic"):
+                src = ConversionService.convert_image_to_pdf(f.storage_path)
+            elif f.file_type == "txt":
+                src = ConversionService.convert_text_to_pdf(f.storage_path)
+            elif f.file_type in ("doc", "docx", "xls", "xlsx", "ppt", "pptx"):
+                src = ConversionService.convert_office_to_pdf(f.storage_path)
+        temp_pdfs.append(src)
+
+    merged_filename = f"merged_{uuid.uuid4().hex}.pdf"
+    merged_path = str(settings.PREVIEWS_DIR / merged_filename)
+    ConversionService.merge_pdfs(temp_pdfs, merged_path)
+    total_pages = ConversionService.get_pdf_page_count(merged_path)
+
+    merged_record = OrderFile(
+        order_id=None,
+        session_id=session.id,
+        original_filename=f"Merged_Document_{len(sorted_files)}_Files.pdf",
+        stored_filename=merged_filename,
+        storage_path=merged_path,
+        converted_pdf_path=merged_path,
+        file_type="pdf",
+        mime_type="application/pdf",
+        file_size_bytes=os.path.getsize(merged_path),
+        sha256_hash=hashlib.sha256(open(merged_path, "rb").read()).hexdigest(),
+        page_count=total_pages
+    )
+    db.add(merged_record)
+    await db.commit()
+    await db.refresh(merged_record)
+
+    ConversionService.render_pdf_page_thumbnail(merged_path, 0)
+
+    return FileUploadResponse(
+        file_id=merged_record.id,
+        original_filename=merged_record.original_filename,
+        file_type="pdf",
+        file_size_bytes=merged_record.file_size_bytes,
+        page_count=total_pages,
+        thumbnail_url=f"/api/files/preview/{merged_record.id}"
+    )
+
+# Image Editing & Sizing
+@router.post("/images/edit", response_model=DocumentConvertResponse)
+async def edit_image(req: ImageEditRequest, db: AsyncSession = Depends(get_db)):
+    res = await db.execute(select(OrderFile).filter_by(id=req.file_id))
+    f = res.scalar_one_or_none()
+    if not f:
+        raise HTTPException(status_code=404, detail="Image file not found")
+
+    # Load source image
+    from PIL import Image, ImageOps, ImageEnhance, ImageDraw
+    img = Image.open(f.storage_path)
+    img = ImageOps.exif_transpose(img)
+
+    # 1. Rotation
+    if req.rotation != 0:
+        img = img.rotate(-req.rotation, expand=True)
+
+    # 2. Crop
+    if req.crop and req.crop.width > 0 and req.crop.height > 0:
+        iw, ih = img.size
+        left = int((req.crop.x / 100.0) * iw)
+        top = int((req.crop.y / 100.0) * ih)
+        right = int(left + (req.crop.width / 100.0) * iw)
+        bottom = int(top + (req.crop.height / 100.0) * ih)
+        left = max(0, min(left, iw - 1))
+        top = max(0, min(top, ih - 1))
+        right = max(left + 1, min(right, iw))
+        bottom = max(top + 1, min(bottom, ih))
+        img = img.crop((left, top, right, bottom))
+
+    # 3. Brightness
+    if req.brightness != 0.0:
+        b_factor = max(0.1, min(2.5, 1.0 + (req.brightness / 100.0)))
+        img = ImageEnhance.Brightness(img).enhance(b_factor)
+
+    # 4. Contrast
+    if req.contrast != 0.0:
+        c_factor = max(0.1, min(2.5, 1.0 + (req.contrast / 100.0)))
+        img = ImageEnhance.Contrast(img).enhance(c_factor)
+
+    # 5. Grayscale
+    if req.grayscale:
+        img = ImageOps.grayscale(img).convert("RGB")
+
+    # Convert mm / cm / in dimensions
+    target_w_mm = req.custom_width_mm
+    target_h_mm = req.custom_height_mm
+    if req.unit == "cm" and target_w_mm and target_h_mm:
+        target_w_mm *= 10.0
+        target_h_mm *= 10.0
+    elif req.unit == "in" and target_w_mm and target_h_mm:
+        target_w_mm *= 25.4
+        target_h_mm *= 25.4
+
+    # Save modified image to temp for conversion
+    temp_img_path = str(settings.PREVIEWS_DIR / f"img_edit_{uuid.uuid4().hex}.jpg")
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    img.save(temp_img_path, "JPEG", quality=95)
+
+    # Render to print-ready A4 PDF
+    output_pdf = str(settings.PREVIEWS_DIR / f"img_pdf_{uuid.uuid4().hex}.pdf")
+    ConversionService.convert_image_to_pdf(
+        image_path=temp_img_path,
+        output_pdf_path=output_pdf,
+        custom_width_mm=target_w_mm,
+        custom_height_mm=target_h_mm
+    )
+
+    f.converted_pdf_path = output_pdf
+    f.page_count = 1
+    await db.commit()
+
+    ConversionService.render_pdf_page_thumbnail(output_pdf, 0)
+
+    return DocumentConvertResponse(
+        file_id=f.id,
+        converted_pdf_url=f"/api/preview/{f.id}",
+        page_count=1,
+        preview_url=f"/api/files/preview/{f.id}"
+    )
+
+# Passport Photo Multi-Copy Generation
+@router.post("/images/passport", response_model=DocumentConvertResponse)
+async def generate_passport_photo(req: PassportPhotoRequest, db: AsyncSession = Depends(get_db)):
+    res = await db.execute(select(OrderFile).filter_by(id=req.file_id))
+    f = res.scalar_one_or_none()
+    if not f:
+        raise HTTPException(status_code=404, detail="Image file not found")
+
+    width_mm = 35.0
+    height_mm = 45.0
+    if req.preset == "2x2":
+        width_mm = 50.8
+        height_mm = 50.8
+    elif req.preset == "custom" and req.custom_width_mm and req.custom_height_mm:
+        width_mm = req.custom_width_mm
+        height_mm = req.custom_height_mm
+
+    output_pdf = str(settings.PREVIEWS_DIR / f"passport_{uuid.uuid4().hex}.pdf")
+
+    pdf_path, total_pages = CollageService.generate_passport_pdf(
+        img_path=f.storage_path,
+        output_pdf_path=output_pdf,
+        width_mm=width_mm,
+        height_mm=height_mm,
+        copies_count=min(max(1, req.copies_count), 24),
+        crop=req.crop,
+        rotation=req.rotation,
+        brightness=req.brightness,
+        contrast=req.contrast,
+        grayscale=req.grayscale,
+        show_cut_guides=req.show_cut_guides
+    )
+
+    f.converted_pdf_path = output_pdf
+    f.page_count = total_pages
+    await db.commit()
+
+    ConversionService.render_pdf_page_thumbnail(output_pdf, 0)
+
+    return DocumentConvertResponse(
+        file_id=f.id,
+        converted_pdf_url=f"/api/preview/{f.id}",
+        page_count=total_pages,
+        preview_url=f"/api/files/preview/{f.id}"
+    )
+
+# Image Duplication in Session
+@router.post("/images/duplicate", response_model=FileUploadResponse)
+async def duplicate_image(req: ImageDuplicateRequest, db: AsyncSession = Depends(get_db)):
+    res = await db.execute(select(OrderFile).filter_by(id=req.file_id))
+    f = res.scalar_one_or_none()
+    if not f:
+        raise HTTPException(status_code=404, detail="Original file not found")
+
+    new_id = uuid.uuid4().hex
+    ext = f.file_type
+    new_filename = f"{new_id}.{ext}"
+    new_path = settings.UPLOAD_DIR / new_filename
+
+    import shutil
+    shutil.copy2(f.storage_path, new_path)
+
+    dup = OrderFile(
+        order_id=None,
+        session_id=f.session_id,
+        original_filename=f"Copy_{f.original_filename}",
+        stored_filename=new_filename,
+        storage_path=str(new_path),
+        converted_pdf_path=f.converted_pdf_path,
+        file_type=ext,
+        mime_type=f.mime_type,
+        file_size_bytes=f.file_size_bytes,
+        sha256_hash=f.sha256_hash,
+        page_count=f.page_count
+    )
+    db.add(dup)
+    await db.commit()
+    await db.refresh(dup)
+
+    return FileUploadResponse(
+        file_id=dup.id,
+        original_filename=dup.original_filename,
+        file_type=ext,
+        file_size_bytes=dup.file_size_bytes,
+        page_count=dup.page_count,
+        thumbnail_url=f"/api/files/preview/{dup.id}"
+    )
+
 # 5. POST /api/collage/generate
 @router.post("/collage/generate", response_model=CollageGenerateResponse)
 async def generate_collage(config: CollageConfigInput, db: AsyncSession = Depends(get_db)):
@@ -379,7 +718,9 @@ async def generate_live_preview(req: PrintOrderSubmitRequest, db: AsyncSession =
     Returns total pages, sheets, cost estimate, and preview URL.
     """
     res = await db.execute(select(OrderFile).filter(OrderFile.id.in_(req.file_ids)))
-    files = res.scalars().all()
+    files_raw = res.scalars().all()
+    order_map = {fid: idx for idx, fid in enumerate(req.file_ids)}
+    files = sorted(files_raw, key=lambda x: order_map.get(x.id, 999))
     if not files:
         raise HTTPException(status_code=400, detail="No files found for preview")
 
@@ -404,14 +745,35 @@ async def generate_live_preview(req: PrintOrderSubmitRequest, db: AsyncSession =
         is_color=(req.settings.color_mode == "color")
     )
 
+    # Generate page preview URLs for mobile-friendly swipeable viewer
+    preview_stem = Path(preview_out).stem
+    preview_pages = []
+    for p_idx in range(total_pages):
+        ConversionService.render_pdf_page_thumbnail(preview_out, p_idx)
+        preview_pages.append(f"/api/files/page-preview/{preview_stem}/{p_idx}")
+
+    paper_dim_map = {
+        "A4": "210 × 297 mm",
+        "Letter": "215.9 × 279.4 mm (8.5 × 11 in)",
+        "Legal": "215.9 × 355.6 mm (8.5 × 14 in)",
+        "A6": "105 × 148 mm",
+        "B5": "176 × 250 mm",
+        "4x6": "101.6 × 152.4 mm (4 × 6 in)"
+    }
+    paper_dimensions = paper_dim_map.get(req.settings.paper_size, "210 × 297 mm (A4)")
+
     return {
         "preview_url": f"/api/preview/collage/{Path(preview_out).name}",
+        "preview_pages": preview_pages,
+        "paper_dimensions": paper_dimensions,
         "total_pages": total_pages,
         "estimated_sheets": sheets,
         "copies": req.settings.copies,
         "total_amount": amount,
         "color_mode": req.settings.color_mode,
-        "paper_size": req.settings.paper_size
+        "paper_size": req.settings.paper_size,
+        "quality": req.settings.quality,
+        "orientation": req.settings.orientation
     }
 
 # 7. POST /api/print (Strictly No Admin Approval Required)
@@ -450,9 +812,11 @@ async def submit_print_order(req: PrintOrderSubmitRequest, db: AsyncSession = De
                 message="Order already submitted (idempotent replay)."
             )
 
-    # 3. Retrieve files
+    # 3. Retrieve files in exact customer order
     res = await db.execute(select(OrderFile).filter(OrderFile.id.in_(req.file_ids)))
-    files = res.scalars().all()
+    files_raw = res.scalars().all()
+    order_map = {fid: idx for idx, fid in enumerate(req.file_ids)}
+    files = sorted(files_raw, key=lambda x: order_map.get(x.id, 999))
     if not files:
         raise HTTPException(status_code=400, detail="No valid files selected for printing")
 
@@ -582,7 +946,13 @@ async def get_print_order_status(
     secret: Optional[str] = Query(None),
     db: AsyncSession = Depends(get_db)
 ):
-    stmt = select(Order).options(selectinload(Order.print_settings)).filter_by(id=order_id)
+    stmt = (
+        select(Order)
+        .options(selectinload(Order.print_settings))
+        .filter(or_(Order.id == order_id, Order.token_number == order_id.strip().upper()))
+        .order_by(Order.created_at.desc())
+        .limit(1)
+    )
     res = await db.execute(stmt)
     order = res.scalar_one_or_none()
 
@@ -603,14 +973,20 @@ async def get_print_order_status(
     can_cancel = (order.status == "queued")
 
     # Detailed status message
+    p_status = cups_service.get_status()
     if order.status == "queued":
-        msg = f"In queue (Position #{q_pos}). Waiting for printer."
+        if not p_status.is_online:
+            msg = f"In queue (Position #{q_pos}). Waiting for HP Smart Tank 585 to come online."
+        else:
+            msg = f"In queue (Position #{q_pos}). Waiting for printer."
     elif order.status == "printing":
         msg = "Printing on HP Smart Tank 585."
     elif order.status == "completed":
         msg = "Printing completed. Please check the printer output tray."
     elif order.status == "cancelled":
         msg = "Order was cancelled."
+    elif order.status == "failed":
+        msg = order.failure_reason or "Print job failed. Check printer status."
     else:
         msg = f"Order status: {order.status}"
 
@@ -642,7 +1018,12 @@ async def cancel_print_order(
     secret: Optional[str] = Query(None),
     db: AsyncSession = Depends(get_db)
 ):
-    stmt = select(Order).filter_by(id=order_id)
+    stmt = (
+        select(Order)
+        .filter(or_(Order.id == order_id, Order.token_number == order_id.strip().upper()))
+        .order_by(Order.created_at.desc())
+        .limit(1)
+    )
     res = await db.execute(stmt)
     order = res.scalar_one_or_none()
     if not order:
@@ -790,11 +1171,14 @@ async def trigger_test_print(
     c.drawString(60, h - 200, "If this page printed clearly, your HP Smart Tank 585 is fully operational.")
     c.save()
 
-    job_id, msg = cups_service.submit_job(
-        test_pdf,
-        title="XeroxGo-Hardware-Test",
-        copies=1,
-        color_mode="monochrome",
-        paper_size="A4"
-    )
-    return {"status": "success", "job_id": job_id, "message": msg}
+    try:
+        job_id, msg = cups_service.submit_job(
+            test_pdf,
+            title="XeroxGo-Hardware-Test",
+            copies=1,
+            color_mode="monochrome",
+            paper_size="A4"
+        )
+        return {"status": "success", "job_id": job_id, "message": msg}
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=str(e))

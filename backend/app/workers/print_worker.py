@@ -12,7 +12,7 @@ from pathlib import Path
 from sqlalchemy import select, update
 from app.core.database import AsyncSessionLocal
 from app.core.config import settings
-from app.models.models import Order, PrintJob, PrintJobEvent, SystemSetting, Printer
+from app.models.models import Order, PrintJob, PrintJobEvent, SystemSetting, Printer, CustomerSession
 from app.printer.cups_service import cups_service
 
 logger = logging.getLogger("xeroxgo.worker.print")
@@ -63,16 +63,17 @@ class PrintQueueWorker:
                 # Emergency pause or disabled
                 return
 
+            # Always monitor any existing in-flight jobs first
+            await self._monitor_active_jobs(db)
+
             # 2. Check if printer is online and accepting jobs
             printer_status = cups_service.get_status()
             if not printer_status.is_online or not printer_status.is_accepting_jobs:
-                # Do not dispatch jobs while printer is offline
+                # Do not dispatch jobs while printer is offline or in error state
                 return
 
             # If printer is currently busy printing a previous job, wait
             if printer_status.state in ("Busy", "Paper required", "Printing error", "Queue paused"):
-                # Check if we have an in-flight job to monitor
-                await self._monitor_active_jobs(db)
                 return
 
             # 3. Find next pending print job in queue (FIFO)
@@ -121,10 +122,14 @@ class PrintQueueWorker:
                 color_mode = "monochrome"
                 paper_size = "A4"
                 quality = "normal"
+                orientation = "portrait"
+                scaling = "fit"
                 if order and order.print_settings:
                     color_mode = order.print_settings.color_mode
                     paper_size = order.print_settings.paper_size
                     quality = order.print_settings.quality
+                    orientation = order.print_settings.orientation or "portrait"
+                    scaling = order.print_settings.scaling or "fit"
 
                 cups_job_id, submit_msg = cups_service.submit_job(
                     file_path=pdf_path,
@@ -132,7 +137,9 @@ class PrintQueueWorker:
                     copies=job.copies,
                     color_mode=color_mode,
                     paper_size=paper_size,
-                    quality=quality
+                    quality=quality,
+                    scaling=scaling,
+                    orientation=orientation
                 )
 
                 # Update job record with CUPS job ID
@@ -190,6 +197,11 @@ class PrintQueueWorker:
                 if ord_obj:
                     ord_obj.status = "completed"
                     ord_obj.completed_at = get_utc_now()
+                    if ord_obj.session_id:
+                        sess_res = await db.execute(select(CustomerSession).filter_by(id=ord_obj.session_id))
+                        sess_obj = sess_res.scalar_one_or_none()
+                        if sess_obj and sess_obj.active_orders_count > 0:
+                            sess_obj.active_orders_count -= 1
 
                 ev = PrintJobEvent(
                     print_job_id=ajob.id,
@@ -206,12 +218,17 @@ class PrintQueueWorker:
                 ord_obj = order_res.scalar_one_or_none()
                 if ord_obj:
                     ord_obj.status = c_status
-                    ord_obj.failure_reason = f"Job was {c_status} in CUPS"
+                    ord_obj.failure_reason = status_info.get("completion_note") or f"Job was {c_status} in print spooler"
+                    if ord_obj.session_id:
+                        sess_res = await db.execute(select(CustomerSession).filter_by(id=ord_obj.session_id))
+                        sess_obj = sess_res.scalar_one_or_none()
+                        if sess_obj and sess_obj.active_orders_count > 0:
+                            sess_obj.active_orders_count -= 1
 
                 ev = PrintJobEvent(
                     print_job_id=ajob.id,
                     event_type=c_status,
-                    message=f"Job marked {c_status} by print spooler"
+                    message=status_info.get("completion_note") or f"Job marked {c_status} by print spooler"
                 )
                 db.add(ev)
                 await db.commit()

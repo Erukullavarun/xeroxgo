@@ -40,7 +40,7 @@ export const AppHeader: React.FC<AppHeaderProps> = ({
         {/* Right Section: Hardware Status, Queue, Controls */}
         <div className="flex items-center gap-2 sm:gap-3">
           {/* Real Printer Status */}
-          <div className="hidden xs:flex">
+          <div className="flex">
             <PrinterStatusBadge status={printerStatus} />
           </div>
 

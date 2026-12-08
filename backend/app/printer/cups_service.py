@@ -7,6 +7,8 @@ Provides discovery, capability inspection, real-time status monitoring, and job 
 import os
 import sys
 import time
+import uuid
+import shutil
 import logging
 import subprocess
 from typing import Dict, List, Optional, Any, Tuple
@@ -22,7 +24,22 @@ try:
     HAS_PYCUPS = True
     logger.info("Native PyCUPS library loaded successfully.")
 except ImportError:
-    logger.warning("PyCUPS library not found. Operating in simulated hardware mode for development.")
+    logger.info("PyCUPS library not found. Operating in native OS/spooler mode.")
+
+# Native Windows win32print integration for Windows development/testing
+HAS_WIN32PRINT = False
+if sys.platform == "win32":
+    try:
+        import site
+        venv_site = Path(__file__).resolve().parent.parent.parent / ".venv" / "Lib" / "site-packages"
+        if venv_site.exists():
+            site.addsitedir(str(venv_site))
+        import win32print
+        import win32api
+        HAS_WIN32PRINT = True
+        logger.info("Native PyWin32 (win32print) loaded successfully.")
+    except ImportError as e:
+        logger.warning(f"PyWin32 not available on Windows: {e}")
 
 class PrinterStatusInfo(BaseModel):
     name: str
@@ -49,6 +66,7 @@ class CupsPrinterService:
         self.printer_name = printer_name
         self.target_model = "HP Smart Tank 585"
         self._simulated_jobs: Dict[int, Dict[str, Any]] = {}
+        self._win_jobs: Dict[int, Dict[str, Any]] = {}
         self._next_sim_job_id = 1001
         self._simulated_state = "idle"
         self._simulated_reasons: List[str] = ["none"]
@@ -69,6 +87,36 @@ class CupsPrinterService:
         """Queries Windows print subsystem when running on Windows host."""
         if sys.platform != "win32":
             return []
+        if HAS_WIN32PRINT:
+            try:
+                printers = []
+                enum_flags = win32print.PRINTER_ENUM_LOCAL | win32print.PRINTER_ENUM_CONNECTIONS
+                for p_tuple in win32print.EnumPrinters(enum_flags):
+                    p_name = p_tuple[2]
+                    try:
+                        h = win32print.OpenPrinter(p_name)
+                        info = win32print.GetPrinter(h, 2)
+                        jobs = win32print.EnumJobs(h, 0, 99, 1)
+                        win32print.ClosePrinter(h)
+                        printers.append({
+                            "Name": p_name,
+                            "DriverName": info.get("pDriverName", ""),
+                            "PrinterStatus": info.get("Status", 0),
+                            "Attributes": info.get("Attributes", 0),
+                            "ActiveJobs": len(jobs)
+                        })
+                    except Exception:
+                        printers.append({
+                            "Name": p_name,
+                            "DriverName": p_tuple[1] if len(p_tuple) > 1 else "",
+                            "PrinterStatus": 0,
+                            "Attributes": 0,
+                            "ActiveJobs": 0
+                        })
+                return printers
+            except Exception as e:
+                logger.warning(f"Error querying win32print: {e}")
+
         try:
             import json
             cmd = ["powershell", "-NoProfile", "-Command", "Get-Printer | Select-Object Name, DriverName, PrinterStatus | ConvertTo-Json"]
@@ -222,6 +270,80 @@ class CupsPrinterService:
             except Exception as e:
                 logger.error(f"Error querying status from CUPS: {e}")
 
+        # Check native Windows print spooler if running on Windows
+        if sys.platform == "win32":
+            win_printers = self._query_windows_printers()
+            hp_printer = None
+            for wp in win_printers:
+                w_name = wp.get("Name", "")
+                w_driver = wp.get("DriverName", "")
+                if "585" in w_name or "580" in w_name or "smart tank" in w_name.lower() or "585" in w_driver.lower():
+                    hp_printer = wp
+                    break
+            if not hp_printer and win_printers:
+                hp_printer = win_printers[0]
+
+            if hp_printer:
+                w_name = hp_printer.get("Name", p_name)
+                status_code = int(hp_printer.get("PrinterStatus", 0) or 0)
+                attributes = int(hp_printer.get("Attributes", 0) or 0)
+                active_count = int(hp_printer.get("ActiveJobs", 0) or 0)
+                work_offline = bool(attributes & 0x00000400)  # PRINTER_ATTRIBUTE_WORK_OFFLINE
+                reasons = []
+                is_accepting = True
+
+                if status_code & 0x00000008:  # PAPER_JAM
+                    state_str = "Printing error"
+                    status_msg = "Paper jam detected in HP Smart Tank 585"
+                    paper_tray = "error"
+                    reasons.append("media-jam")
+                    is_accepting = False
+                elif status_code & 0x00000010:  # PAPER_OUT
+                    state_str = "Paper required"
+                    status_msg = "Printer tray empty — please load A4 paper"
+                    paper_tray = "empty"
+                    reasons.append("media-empty")
+                    is_accepting = False
+                elif (status_code & 0x00000002) or (status_code & 0x00000040) or (status_code & 0x00100000):  # ERROR / NO_TONER / USER_INTERVENTION
+                    state_str = "Printing error"
+                    status_msg = "HP Smart Tank 585 reported a hardware or ink error"
+                    paper_tray = "error"
+                    reasons.append("printer-error")
+                    is_accepting = False
+                elif (status_code & 0x00000080) or (status_code & 0x00001000) or work_offline:  # OFFLINE / NOT_AVAILABLE
+                    state_str = "Offline"
+                    status_msg = f"{w_name} is offline — turn on printer and connect to local Wi-Fi"
+                    paper_tray = "ready"
+                    reasons.append("offline")
+                    is_accepting = False
+                elif status_code & 0x00000001:  # PAUSED
+                    state_str = "Queue paused"
+                    status_msg = "Print queue is currently paused in Windows"
+                    paper_tray = "ready"
+                    reasons.append("paused")
+                    is_accepting = False
+                elif active_count > 0 or (status_code & 0x00000400) or (status_code & 0x00000200):
+                    state_str = "Busy"
+                    status_msg = f"Printing in progress ({active_count} active job{'s' if active_count != 1 else ''})"
+                    paper_tray = "ready"
+                    reasons.append("processing")
+                else:
+                    state_str = "Available"
+                    status_msg = f"{w_name} is online and ready for print jobs"
+                    paper_tray = "ready"
+                    reasons.append("none")
+
+                return PrinterStatusInfo(
+                    name=p_name,
+                    is_online=(state_str != "Offline"),
+                    state=state_str,
+                    state_reasons=reasons,
+                    status_message=status_msg,
+                    is_accepting_jobs=is_accepting,
+                    active_jobs_count=active_count,
+                    paper_tray_status=paper_tray
+                )
+
         # Simulated fallback for development / test
         active_count = len([j for j in self._simulated_jobs.values() if j.get("status") in ("pending", "processing")])
         if self._simulated_state == "idle" and active_count > 0:
@@ -260,7 +382,8 @@ class CupsPrinterService:
         paper_size: str = "A4",
         quality: str = "normal",  # draft, normal, high
         page_ranges: Optional[str] = None,
-        scaling: str = "fit"  # fit, actual, custom
+        scaling: str = "fit",  # fit, actual, custom
+        orientation: str = "portrait"
     ) -> Tuple[int, str]:
         """
         Submits PDF document to CUPS with exact IPP options for HP Smart Tank 585.
@@ -328,39 +451,97 @@ class CupsPrinterService:
                 logger.error(f"CUPS printFile failed: {e}")
                 raise RuntimeError(f"CUPS printer submission failed: {e}")
 
-        # If on Windows host, dispatch directly to target Windows printer
+        # If on Windows host, dispatch directly to target Windows printer via real spooler
         if sys.platform == "win32":
+            current_status = self.get_status()
+            if not current_status.is_online or not current_status.is_accepting_jobs:
+                raise RuntimeError(current_status.status_message or "HP Smart Tank 585 is offline or not accepting jobs")
+
             win_printers = self._query_windows_printers()
             target_win_printer = None
             for wp in win_printers:
                 w_name = wp.get("Name", "")
-                if "585" in w_name or "580" in w_name or "smart tank" in w_name.lower():
+                w_driver = wp.get("DriverName", "")
+                if "585" in w_name or "580" in w_name or "smart tank" in w_name.lower() or "585" in w_driver.lower():
                     target_win_printer = w_name
                     break
             if not target_win_printer and win_printers:
                 target_win_printer = win_printers[0].get("Name")
 
-            job_id = self._next_sim_job_id
-            self._next_sim_job_id += 1
-            if target_win_printer:
-                try:
-                    script_path = Path(__file__).resolve().parent.parent.parent.parent / "scripts" / "windows_print.ps1"
-                    if script_path.exists():
-                        cmd = [
-                            "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                            "-File", str(script_path),
-                            "-PdfPath", str(pdf_file),
-                            "-PrinterName", target_win_printer
-                        ]
-                        subprocess.Popen(cmd)
-                        logger.info(f"Dispatched Windows print job {job_id} to '{target_win_printer}'")
-                        self._simulated_jobs[job_id] = {
-                            "id": job_id, "title": title, "file": str(pdf_file),
-                            "options": ipp_options, "status": "completed", "created_at": time.time()
-                        }
-                        return job_id, f"Submitted to {target_win_printer} (Job #{job_id})"
-                except Exception as e:
-                    logger.error(f"Error executing Windows print script: {e}")
+            if not target_win_printer:
+                raise RuntimeError("No Windows printer installed for HP Smart Tank 585")
+
+            script_path = Path(__file__).resolve().parent.parent.parent.parent / "scripts" / "windows_print.ps1"
+            if not script_path.exists():
+                raise RuntimeError(f"Windows print dispatcher missing: {script_path}")
+
+            # Render PDF pages to high-resolution 300 DPI PNGs via PyMuPDF for native PrintDocument spooling
+            from app.core.config import settings
+            pages_dir = settings.TEMP_DIR / f"winprint_{uuid.uuid4().hex}"
+            pages_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                import fitz
+                doc = fitz.open(str(pdf_file))
+                if len(doc) == 0:
+                    doc.close()
+                    raise RuntimeError("Cannot print empty PDF document")
+                for idx, page in enumerate(doc):
+                    pix = page.get_pixmap(dpi=300, colorspace=fitz.csGRAY if color_mode != "color" else fitz.csRGB)
+                    pix.save(str(pages_dir / f"page_{idx + 1:04d}.png"))
+                doc.close()
+
+                before_job_ids = set()
+                if HAS_WIN32PRINT:
+                    try:
+                        h = win32print.OpenPrinter(target_win_printer)
+                        before_job_ids = {j["JobId"] for j in win32print.EnumJobs(h, 0, 99, 1)}
+                        win32print.ClosePrinter(h)
+                    except Exception:
+                        pass
+
+                cmd = [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", str(script_path),
+                    "-PrinterName", target_win_printer,
+                    "-PagesDir", str(pages_dir),
+                    "-Copies", str(max(1, min(copies, 3))),
+                    "-ColorMode", color_mode,
+                    "-Orientation", orientation,
+                    "-PaperSize", paper_size,
+                ]
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                if proc.returncode != 0:
+                    err_detail = (proc.stderr or proc.stdout or "Unknown Windows spooler error").strip()
+                    raise RuntimeError(f"Windows spooler error: {err_detail}")
+
+                after_job_ids = set()
+                if HAS_WIN32PRINT:
+                    try:
+                        h = win32print.OpenPrinter(target_win_printer)
+                        after_job_ids = {j["JobId"] for j in win32print.EnumJobs(h, 0, 99, 1)}
+                        win32print.ClosePrinter(h)
+                    except Exception:
+                        pass
+
+                new_win_jobs = sorted(list(after_job_ids - before_job_ids))
+                job_id = new_win_jobs[0] if new_win_jobs else self._next_sim_job_id
+                if not new_win_jobs:
+                    self._next_sim_job_id += 1
+
+                self._win_jobs[job_id] = {
+                    "id": job_id,
+                    "title": title,
+                    "printer": target_win_printer,
+                    "win_job_ids": new_win_jobs,
+                    "pages_dir": str(pages_dir),
+                    "created_at": time.time(),
+                }
+                logger.info(f"Dispatched Windows print job {job_id} to '{target_win_printer}' (spooler IDs={new_win_jobs})")
+                return job_id, f"Submitted to {target_win_printer} (Job #{job_id})"
+            except Exception as e:
+                shutil.rmtree(pages_dir, ignore_errors=True)
+                logger.error(f"Windows printing failed: {e}")
+                raise RuntimeError(f"Windows printing failed: {e}")
 
         # Simulated submission for development / test
         job_id = self._next_sim_job_id
@@ -413,7 +594,68 @@ class CupsPrinterService:
             except Exception as e:
                 logger.warning(f"Could not query CUPS job {job_id}: {e}")
 
-        # Simulated job query
+        # Real Windows Print Spooler tracking
+        win_job = self._win_jobs.get(job_id)
+        if win_job:
+            printer_name = win_job["printer"]
+            win_job_ids = win_job.get("win_job_ids", [])
+            active_matching = []
+            if HAS_WIN32PRINT:
+                try:
+                    h = win32print.OpenPrinter(printer_name)
+                    jobs = win32print.EnumJobs(h, 0, 99, 1)
+                    win32print.ClosePrinter(h)
+                    active_matching = [j for j in jobs if j.get("JobId") in win_job_ids]
+                except Exception as e:
+                    logger.warning(f"Failed to query Windows spooler jobs: {e}")
+
+            if active_matching:
+                j_info = active_matching[0]
+                j_status = int(j_info.get("Status", 0) or 0)
+                if j_status & (0x00000002 | 0x00000020 | 0x00000040 | 0x00000400 | 0x00000100):  # ERROR / OFFLINE / PAPEROUT / USER_INTERVENTION / BLOCKED_DEVQ
+                    return {
+                        "job_id": job_id,
+                        "status": "failed",
+                        "raw_state": j_status,
+                        "state_reasons": ["spooler-error"],
+                        "physical_verified": False,
+                        "completion_note": "Windows spooler reported a printer error or offline condition."
+                    }
+                return {
+                    "job_id": job_id,
+                    "status": "printing",
+                    "raw_state": j_status,
+                    "state_reasons": ["spooling-or-printing"],
+                    "physical_verified": False,
+                    "completion_note": "Printing in progress on HP Smart Tank 585..."
+                }
+
+            # Job left the Windows spooler: verify printer itself did not go offline/error
+            p_stat = self.get_status()
+            if not p_stat.is_online:
+                return {
+                    "job_id": job_id,
+                    "status": "failed",
+                    "raw_state": 8,
+                    "state_reasons": ["printer-offline"],
+                    "physical_verified": False,
+                    "completion_note": p_stat.status_message
+                }
+
+            pages_dir = win_job.get("pages_dir")
+            if pages_dir:
+                shutil.rmtree(pages_dir, ignore_errors=True)
+            self._win_jobs.pop(job_id, None)
+            return {
+                "job_id": job_id,
+                "status": "completed",
+                "raw_state": 9,
+                "state_reasons": ["job-completed-successfully"],
+                "physical_verified": True,
+                "completion_note": "Document printed — please check the HP Smart Tank 585 output tray."
+            }
+
+        # Simulated job query (used only when no CUPS and no Windows printer is present)
         sim = self._simulated_jobs.get(job_id)
         if sim:
             elapsed = time.time() - sim.get("created_at", 0)
@@ -448,6 +690,20 @@ class CupsPrinterService:
             except Exception as e:
                 logger.error(f"Failed to cancel CUPS job #{job_id}: {e}")
                 return False
+
+        if job_id in self._win_jobs:
+            wjob = self._win_jobs.pop(job_id)
+            if HAS_WIN32PRINT:
+                try:
+                    h = win32print.OpenPrinter(wjob["printer"])
+                    for wjid in wjob.get("win_job_ids", []):
+                        win32print.SetJob(h, wjid, 0, None, win32print.JOB_CONTROL_CANCEL)
+                    win32print.ClosePrinter(h)
+                except Exception as e:
+                    logger.warning(f"Failed to cancel Windows spooler job #{job_id}: {e}")
+            if wjob.get("pages_dir"):
+                shutil.rmtree(wjob["pages_dir"], ignore_errors=True)
+            return True
 
         if job_id in self._simulated_jobs:
             self._simulated_jobs[job_id]["status"] = "cancelled"

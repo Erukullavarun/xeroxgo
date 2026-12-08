@@ -63,6 +63,13 @@ export const ImageResizeEditor: React.FC<ImageResizeEditorProps> = ({
   const [heightMm, setHeightMm] = useState<number>(defaultH);
   const [selectedPreset, setSelectedPreset] = useState<string>(slot?.preset || 'custom');
 
+  // Image Adjustments
+  const [brightness, setBrightness] = useState<number>(0);
+  const [contrast, setContrast] = useState<number>(0);
+  const [grayscale, setGrayscale] = useState<boolean>(false);
+  const [borderWidthMm, setBorderWidthMm] = useState<number>(0);
+  const [borderColor, setBorderColor] = useState<string>('black');
+
   // Aspect ratio of source image (default 1)
   const [sourceRatio, setSourceRatio] = useState<number>(1);
   const [sourceResolution, setSourceResolution] = useState<{ w: number; h: number }>({ w: 1200, h: 1200 });
@@ -297,8 +304,13 @@ export const ImageResizeEditor: React.FC<ImageResizeEditorProps> = ({
         lock_aspect_ratio: lockRatio,
         preset: selectedPreset,
         rotation,
-        fit_mode: 'custom_size'
-      },
+        fit_mode: 'custom_size',
+        brightness,
+        contrast,
+        grayscale,
+        border_width_mm: borderWidthMm,
+        border_color: borderColor
+      } as any,
       applyToAll
     );
     onClose();
@@ -382,9 +394,12 @@ export const ImageResizeEditor: React.FC<ImageResizeEditorProps> = ({
                 }}
               >
                 <img
-                  src={`/api/v1/customer/preview-thumbnail/${file.id}`}
+                  src={file.thumbnail_url || `/api/files/preview/${file.id}`}
                   alt="Resize preview"
                   className="w-full h-full object-cover pointer-events-none"
+                  style={{
+                    filter: `brightness(${1 + brightness / 100}) contrast(${1 + contrast / 100}) ${grayscale ? 'grayscale(100%)' : ''}`
+                  }}
                 />
 
                 {/* Dimension Badge in center */}

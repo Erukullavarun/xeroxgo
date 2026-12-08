@@ -12,10 +12,56 @@ import {
   QueueStatusResponse,
   PrinterCapabilities,
   PrinterStatusInfo,
-  CollageConfig
+  CollageConfig,
+  DocumentPageItem,
+  DocumentEditPayload,
+  ImageEditPayload,
+  PassportPhotoPayload
 } from '../types';
 
 const API_BASE = '/api';
+
+async function parseErrorDetail(res: Response, fallback: string): Promise<string> {
+  if (res.status === 511) {
+    return 'Public tunnel requires verification (HTTP 511). Use the local Wi-Fi URL or complete the tunnel prompt.';
+  }
+  const contentType = res.headers.get('content-type') || '';
+  if (contentType.includes('application/json')) {
+    const err = await res.json().catch(() => null);
+    if (err && typeof err.detail === 'string') return err.detail;
+    if (err && Array.isArray(err.detail)) {
+      return err.detail.map((d: any) => d.msg || JSON.stringify(d)).join('; ');
+    }
+  }
+  return `${fallback} (HTTP ${res.status})`;
+}
+
+function normalizeUploadedFile(data: any): UploadedFileItem {
+  return {
+    id: data.id || data.file_id,
+    original_filename: data.original_filename,
+    file_type: data.file_type,
+    file_size_bytes: data.file_size_bytes,
+    page_count: data.page_count,
+    thumbnail_url: data.thumbnail_url,
+  };
+}
+
+function normalizeCollageConfig(config?: CollageConfig): any {
+  if (!config) return undefined;
+  return {
+    ...config,
+    pages: config.pages.map((p) => ({
+      ...p,
+      slots: p.slots.map((s) => ({
+        ...s,
+        custom_width_mm: s.custom_width_mm ?? s.width_mm ?? 85,
+        custom_height_mm: s.custom_height_mm ?? s.height_mm ?? 80,
+        lock_aspect_ratio: s.lock_aspect_ratio ?? s.aspect_ratio_locked ?? true,
+      })),
+    })),
+  };
+}
 
 // 1. Session API
 export async function getSession(sessionToken?: string, accessCode?: string): Promise<SystemSessionInfo> {
@@ -24,7 +70,7 @@ export async function getSession(sessionToken?: string, accessCode?: string): Pr
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ session_token: sessionToken, access_code: accessCode })
   });
-  if (!res.ok) throw new Error('Failed to create or restore customer session');
+  if (!res.ok) throw new Error(await parseErrorDetail(res, 'Failed to create or restore customer session'));
   return res.json();
 }
 
@@ -55,7 +101,7 @@ export async function uploadDocument(
       if (xhr.status >= 200 && xhr.status < 300) {
         try {
           const data = JSON.parse(xhr.responseText);
-          resolve(data);
+          resolve(normalizeUploadedFile(data));
         } catch {
           reject(new Error('Invalid response from server'));
         }
@@ -110,11 +156,10 @@ export async function generateCollagePreview(
   const res = await fetch(`${API_BASE}/collage/generate`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(config)
+    body: JSON.stringify(normalizeCollageConfig(config))
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: 'Collage generation failed' }));
-    throw new Error(err.detail || 'Collage generation failed');
+    throw new Error(await parseErrorDetail(res, 'Collage generation failed'));
   }
   return res.json();
 }
@@ -146,13 +191,12 @@ export async function generateLivePreview(
         quality: settings.quality,
         collated: settings.collated
       },
-      collage_config: collageConfig,
+      collage_config: normalizeCollageConfig(collageConfig),
       customer_notes: settings.customer_notes
     })
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: 'Failed to generate print preview' }));
-    throw new Error(err.detail || 'Failed to generate print preview');
+    throw new Error(await parseErrorDetail(res, 'Failed to generate print preview'));
   }
   return res.json();
 }
@@ -194,13 +238,12 @@ export async function submitPrintOrder(
         quality: settings.quality,
         collated: settings.collated
       },
-      collage_config: collageConfig,
+      collage_config: normalizeCollageConfig(collageConfig),
       customer_notes: settings.customer_notes
     })
   });
   if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: 'Print order submission failed' }));
-    throw new Error(err.detail || 'Print order submission failed');
+    throw new Error(await parseErrorDetail(res, 'Print order submission failed'));
   }
   return res.json();
 }
@@ -245,4 +288,73 @@ export async function getQueueStatus(): Promise<QueueStatusResponse> {
   const res = await fetch(`${API_BASE}/queue/status`);
   if (!res.ok) throw new Error('Failed to read queue status');
   return res.json();
+}
+
+// 12. Visual Document Page Operations
+export async function getDocumentPages(fileId: string): Promise<{ file_id: string; total_pages: number; pages: DocumentPageItem[] }> {
+  const res = await fetch(`${API_BASE}/documents/${fileId}/pages`);
+  if (!res.ok) throw new Error('Failed to load document pages');
+  return res.json();
+}
+
+export async function editDocument(payload: DocumentEditPayload): Promise<{ file_id: string; converted_pdf_url: string; page_count: number; preview_url?: string }> {
+  const res = await fetch(`${API_BASE}/documents/edit`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Document edit failed' }));
+    throw new Error(err.detail || 'Document edit failed');
+  }
+  return res.json();
+}
+
+export async function mergeDocuments(sessionToken: string, fileIds: string[]): Promise<UploadedFileItem> {
+  const res = await fetch(`${API_BASE}/documents/merge`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session_token: sessionToken, file_ids: fileIds })
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorDetail(res, 'Merge documents failed'));
+  }
+  return normalizeUploadedFile(await res.json());
+}
+
+// 13. Mobile Image Editing & Passport Photos
+export async function editImage(payload: ImageEditPayload): Promise<{ file_id: string; converted_pdf_url: string; page_count: number; preview_url?: string }> {
+  const res = await fetch(`${API_BASE}/images/edit`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorDetail(res, 'Image edit failed'));
+  }
+  return res.json();
+}
+
+export async function generatePassportPhoto(payload: PassportPhotoPayload): Promise<{ file_id: string; converted_pdf_url: string; page_count: number; preview_url?: string }> {
+  const res = await fetch(`${API_BASE}/images/passport`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorDetail(res, 'Passport photo generation failed'));
+  }
+  return res.json();
+}
+
+export async function duplicateImage(sessionToken: string, fileId: string): Promise<UploadedFileItem> {
+  const res = await fetch(`${API_BASE}/images/duplicate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ session_token: sessionToken, file_id: fileId })
+  });
+  if (!res.ok) {
+    throw new Error(await parseErrorDetail(res, 'Duplicate image failed'));
+  }
+  return normalizeUploadedFile(await res.json());
 }

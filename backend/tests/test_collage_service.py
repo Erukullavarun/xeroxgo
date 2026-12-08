@@ -65,6 +65,39 @@ def test_collage_render_and_pdf():
     assert total_pages == 2
     print(f"[PASS] Generated multi-page A4 collage PDF with exact dimensions. Pages = {total_pages}")
 
+def test_passport_photo_generation():
+    test_img = settings.TEMP_DIR / "passport_sample.png"
+    img = Image.new("RGB", (600, 800), color=(180, 200, 240))
+    img.save(str(test_img), "PNG")
+
+    # 1. Test 6 copies (1 page) with 35x45mm preset
+    out_pdf_6 = str(settings.TEMP_DIR / "passport_6.pdf")
+    pdf_6, p_count_6 = CollageService.generate_passport_pdf(
+        img_path=str(test_img),
+        output_pdf_path=out_pdf_6,
+        width_mm=35.0,
+        height_mm=45.0,
+        copies_count=6,
+        show_cut_guides=True
+    )
+    assert Path(pdf_6).exists()
+    assert p_count_6 == 1
+    print("[PASS] 6-photo passport grid (1 page) verified.")
+
+    # 2. Test 12 copies (2 pages) with 2x2 inch preset
+    out_pdf_12 = str(settings.TEMP_DIR / "passport_12.pdf")
+    pdf_12, p_count_12 = CollageService.generate_passport_pdf(
+        img_path=str(test_img),
+        output_pdf_path=out_pdf_12,
+        width_mm=50.8,
+        height_mm=50.8,
+        copies_count=12,
+        show_cut_guides=True
+    )
+    assert Path(pdf_12).exists()
+    assert p_count_12 == 2
+    print("[PASS] 12-photo 2x2 inch passport grid (2 pages) verified.")
+
 if __name__ == "__main__":
     test_pagination_rule()
     test_dpi_check()
