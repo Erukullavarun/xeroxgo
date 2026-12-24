@@ -100,7 +100,7 @@ async def protect(r,call_next):
             return JSONResponse({"detail":"Enter the private demo code first."},401,headers={"Cache-Control":"no-store"})
     if r.method not in ("GET","HEAD"):
         origin=r.headers.get("origin")
-        if origin and origin.rstrip("/") != os.environ.get("XEROX_PUBLIC_URL",str(r.base_url).rstrip("/")).rstrip("/"):
+        if r.url.path != "/access" and origin and origin.rstrip("/") != os.environ.get("XEROX_PUBLIC_URL",str(r.base_url).rstrip("/")).rstrip("/") and r.headers.get("sec-fetch-site") != "same-origin":
             return JSONResponse({"detail":"Invalid request origin."},403)
     response=await call_next(r)
     response.headers.update({"Cache-Control":"no-store","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer","X-Frame-Options":"DENY"})
