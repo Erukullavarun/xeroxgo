@@ -1,0 +1,32 @@
+const {readFileSync}=require('node:fs');
+const assert=require('node:assert/strict');
+const vm=require('node:vm');
+const src=readFileSync(new URL('../public/app.js','file://'+__filename),'utf8');
+const fragment=src.slice(src.indexOf('const MB=1024*1024;'),src.indexOf('async function customer(slug)'));
+let decode=0,closed=0,draw=0,dimensions,blobSize=120000,apiCalls=0,reply=[];
+class FakeFile{constructor(parts,name,options){this.size=parts.reduce((n,x)=>n+x.size,0);this.name=name;Object.assign(this,options)}}
+const context={File:FakeFile,createImageBitmap:async()=>{decode++;return {width:4000,height:3000,close(){closed++}}},document:{createElement(){return {width:0,height:0,getContext(){return {fillRect(){},drawImage(){draw++}}},toBlob(cb){dimensions=[this.width,this.height];cb({size:blobSize})}}}},setTimeout:fn=>fn(),Math,api:async()=>{apiCalls++;let value=reply.shift();if(value instanceof Error)throw value;return value}};
+vm.createContext(context);vm.runInContext(fragment+'\nglobalThis.fns={compressPrintPhoto,prepareUpload,previewWithBackoff}',context);
+const {compressPrintPhoto,prepareUpload,previewWithBackoff}=context.fns;
+const large={size:3000000,name:'photo.png',type:'image/png',lastModified:123};
+const pdf={size:700000,name:'document.pdf',type:'application/pdf'};
+(async()=>{
+ assert.equal(await compressPrintPhoto(pdf,'documents','standard'),pdf);assert.equal(decode,0);
+ assert.equal(await compressPrintPhoto(large,'documents','standard'),large);assert.equal(decode,0);
+ assert.equal(await compressPrintPhoto(large,'photos','original'),large);assert.equal(decode,0);
+ console.log('PASS: original mode, PDF and scans never transcoded');
+ const result=await compressPrintPhoto(large,'collage','standard');
+ assert.equal(result.size,120000);assert.equal(result.type,'image/jpeg');assert.equal(result.name,'photo.jpg');assert.deepEqual(dimensions,[2400,1800]);assert.equal(draw,1);assert.equal(closed,1);
+ console.log('PASS: standard downscales and uses smaller JPEG, preserves ratio and releases bitmap (mock canvas)');
+ blobSize=4000000;assert.equal(await compressPrintPhoto(large,'photos','standard'),large);
+ console.log('PASS: never upload a larger transcoded result');
+ await assert.rejects(prepareUpload([{...large,size:11*1024*1024}],'photos','original',()=>{}),/10 MB/);
+ await assert.rejects(prepareUpload(Array(3).fill({...large,size:8*1024*1024}),'photos','original',()=>{}),/20 MB/);
+ console.log('PASS: per-file and total size limits checked before upload');
+ const busy=Object.assign(Error('Preview station busy. Try again shortly.'),{status:429});reply=[busy,busy,{pages:1}];apiCalls=0;assert.equal((await previewWithBackoff('/preview',{},()=>{},()=>true)).pages,1);assert.equal(apiCalls,3);
+ console.log('PASS: bounded wait/retry for a busy preview worker');
+ reply=[Object.assign(Error('Shop queue is full.'),{status:429})];apiCalls=0;await assert.rejects(previewWithBackoff('/preview',{},()=>{},()=>true),/queue is full/);assert.equal(apiCalls,1);
+ reply=[busy,busy,busy,busy];apiCalls=0;await assert.rejects(previewWithBackoff('/preview',{},()=>{},()=>true),/busy/);assert.equal(apiCalls,4);
+ reply=[{pages:1}];apiCalls=0;assert.equal(await previewWithBackoff('/preview',{},()=>{},()=>false),null);assert.equal(apiCalls,0);
+ console.log('PASS: full shop queue not retried; bounded maximum; changed form cancels attempt');
+})().catch(e=>{console.error(e);process.exitCode=1});
