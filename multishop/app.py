@@ -154,8 +154,15 @@ async def protect(r,call_next):
         scope=guest_shop(r.cookies.get("xg_customer",""))
         api_match=re.fullmatch(r"/api/shop/([a-z0-9-]+)(?:/(?:preview|submit|track))?",r.url.path)
         guest_ok=bool(scope and ((page_match and page_match.group(1)==scope) or (api_match and api_match.group(1)==scope) or r.url.path.startswith("/static/")))
+        # Existing shop owners sign in directly. Every private owner API
+        # still calls owner() and requires a valid shop-scoped session.
+        direct_owner_route=(
+            (r.method in ("GET","HEAD") and r.url.path in ("/","/owner","/static/app.js","/static/style.css"))
+            or (r.method=="POST" and r.url.path in ("/api/login","/api/logout"))
+            or r.url.path=="/api/owner" or r.url.path.startswith("/api/owner/")
+        )
         expected="Basic "+base64.b64encode(("demo:"+DEMO_ACCESS).encode()).decode()
-        if not guest_ok and not valid_demo_cookie(r.cookies.get("xg_demo_access","")) and not hmac.compare_digest(r.headers.get("authorization","").encode(),expected.encode()):
+        if not direct_owner_route and not guest_ok and not valid_demo_cookie(r.cookies.get("xg_demo_access","")) and not hmac.compare_digest(r.headers.get("authorization","").encode(),expected.encode()):
             if r.method=="GET" and re.fullmatch(r"/(?:owner|s/[a-z0-9-]+)?",r.url.path):
                 return RedirectResponse("/access?next_path="+quote(safe_next(r.url.path),safe=""),status_code=303)
             return JSONResponse({"detail":"Open your shop QR link or sign in first."},401,headers={"Cache-Control":"no-store"})

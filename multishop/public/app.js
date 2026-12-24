@@ -9,7 +9,7 @@ function showThumbnails(t,el){el.innerHTML=t.map(x=>'<img alt="Prepared print sh
 function auth(mode='login'){
   const login=mode!=='register';
   app.innerHTML='<div class="hero auth-hero"><h1>Xerox Go</h1><p>Give customers a QR code and manage every print request from your phone or PC.</p></div><form id="authForm" class="card auth-card"><h2>'+(login?'Login':'Register account')+'</h2>'+(!login?'<label>Shop name<input name="name" required maxlength="60" autocomplete="organization"></label>':'')+'<label>Email<input name="email" type="email" autocomplete="username" required></label><label>Password<input name="password" type="password" '+(login?'autocomplete="current-password"':'autocomplete="new-password" minlength="12"')+' required></label><button class="auth-submit">'+(login?'Login':'Register account')+'</button><p class="auth-switch">'+(login?'New to Xerox Go?':'Already registered?')+' <button type="button" id="switchAuth" class="text-button">'+(login?'Register account':'Login')+'</button></p></form>';
-  $('authForm').onsubmit=task(async e=>{await api('/api/'+(login?'login':'register'),Object.fromEntries(new FormData(e.target)));location.href='/owner'});
+  $('authForm').onsubmit=task(async e=>{try{await api('/api/'+(login?'login':'register'),Object.fromEntries(new FormData(e.target)));location.href='/owner'}catch(err){if(!login&&err.status===401){error.textContent='New shop registration is invite-only during this pilot.';const link=document.createElement('a');link.href='/access?next_path=%2Fowner';link.textContent=' Open registration access';error.append(link);return}throw err}});
   $('switchAuth').onclick=()=>{error.textContent='';auth(login?'register':'login')};
 }
 let lastWaiting=new Set(), initial=true;
