@@ -81,6 +81,25 @@ def obj(row):
 def set_cookie(response,c,sid):
     t=secret();c.execute("INSERT INTO session VALUES(?,?,?)",(digest(t),sid,now()+86400))
     response.set_cookie("xg_session",t,httponly=True,samesite="strict",secure=os.environ.get("XEROX_HTTPS")=="1",max_age=86400)
+def customer_entry(slug):
+    return hmac.new(DEMO_ACCESS.encode(),("customer-entry:"+slug).encode(),hashlib.sha256).hexdigest()[:32]
+
+def customer_path(slug):
+    return "/s/"+slug+("?entry="+customer_entry(slug) if DEMO_ACCESS else "")
+
+def guest_cookie(slug):
+    stamp=str(now())
+    value=slug+"."+stamp
+    return value+"."+hmac.new(DEMO_ACCESS.encode(),("customer-session:"+value).encode(),hashlib.sha256).hexdigest()
+
+def guest_shop(value):
+    try:
+        slug,stamp,mac=value.split(".",2)
+        if not re.fullmatch(r"[a-z0-9-]+",slug) or not 0<=now()-int(stamp)<43200:return None
+        expected=hmac.new(DEMO_ACCESS.encode(),("customer-session:"+slug+"."+stamp).encode(),hashlib.sha256).hexdigest()
+        return slug if hmac.compare_digest(mac.encode(),expected.encode()) else None
+    except (ValueError,TypeError):return None
+
 def safe_next(value):
     return value if isinstance(value,str) and re.fullmatch(r"/(?:owner|s/[a-z0-9-]+)?",value) else "/owner"
 
@@ -115,11 +134,22 @@ def enter_access(r:Request,code:str=Form(...),next_path:str=Form("/owner")):
 @app.middleware("http")
 async def protect(r,call_next):
     if DEMO_ACCESS and r.url.path not in ("/healthz","/access") and not r.url.path.startswith("/api/agent/"):
+        page_match=re.fullmatch(r"/s/([a-z0-9-]+)",r.url.path)
+        if r.method=="GET" and page_match and r.query_params.get("entry"):
+            slug=page_match.group(1)
+            if hmac.compare_digest(r.query_params["entry"].encode(),customer_entry(slug).encode()):
+                response=RedirectResponse("/s/"+slug,status_code=303)
+                response.set_cookie("xg_customer",guest_cookie(slug),httponly=True,samesite="lax",secure=os.environ.get("XEROX_HTTPS")=="1",max_age=43200)
+                response.headers["Referrer-Policy"]="no-referrer"
+                return response
+        scope=guest_shop(r.cookies.get("xg_customer",""))
+        api_match=re.fullmatch(r"/api/shop/([a-z0-9-]+)(?:/(?:preview|submit|track))?",r.url.path)
+        guest_ok=bool(scope and ((page_match and page_match.group(1)==scope) or (api_match and api_match.group(1)==scope) or r.url.path.startswith("/static/")))
         expected="Basic "+base64.b64encode(("demo:"+DEMO_ACCESS).encode()).decode()
-        if not valid_demo_cookie(r.cookies.get("xg_demo_access","")) and not hmac.compare_digest(r.headers.get("authorization",""),expected):
+        if not guest_ok and not valid_demo_cookie(r.cookies.get("xg_demo_access","")) and not hmac.compare_digest(r.headers.get("authorization","").encode(),expected.encode()):
             if r.method=="GET" and re.fullmatch(r"/(?:owner|s/[a-z0-9-]+)?",r.url.path):
                 return RedirectResponse("/access?next_path="+quote(safe_next(r.url.path),safe=""),status_code=303)
-            return JSONResponse({"detail":"Enter the private demo code first."},401,headers={"Cache-Control":"no-store"})
+            return JSONResponse({"detail":"Open your shop QR link or sign in first."},401,headers={"Cache-Control":"no-store"})
     if r.method not in ("GET","HEAD"):
         max_body=22*1024*1024 if r.url.path.endswith("/preview") else 500_000
         length=r.headers.get("content-length")
@@ -171,7 +201,7 @@ def logout(r:Request):
 def dashboard(r:Request):
     with db() as c:
         cleanup(c);s=owner(c,r); rows=c.execute("SELECT * FROM job WHERE shop=? AND state!='preview' ORDER BY created DESC LIMIT 50",(s["id"],)).fetchall()
-        return {"name":s["name"],"slug":s["slug"],"logo":s["logo"],"agent_online":s["heartbeat"]>now()-20,"jobs":[obj(j) for j in rows]}
+        return {"name":s["name"],"slug":s["slug"],"customer_path":customer_path(s["slug"]),"logo":s["logo"],"agent_online":s["heartbeat"]>now()-20,"jobs":[obj(j) for j in rows]}
 @app.post("/api/owner/logo")
 def logo(r:Request, data:dict):
     from PIL import Image
@@ -280,7 +310,7 @@ def qr(r:Request):
     with db() as c:
         s=owner(c,r);slug=s["slug"]
     # Set the explicit public URL before generating counter signs.
-    url=os.environ.get("XEROX_PUBLIC_URL",str(r.base_url).rstrip("/"))+"/s/"+slug
+    url=os.environ.get("XEROX_PUBLIC_URL",str(r.base_url).rstrip("/"))+customer_path(slug)
     widget=QrCodeWidget(url); widget.draw(); matrix=widget.qr.modules
     scale=8; image=Image.new("RGB",((len(matrix)+8)*scale,)*2,"white"); draw=ImageDraw.Draw(image)
     for y,row in enumerate(matrix):
