@@ -2,7 +2,9 @@ import base64, hashlib, hmac, io, json, os, re, secrets, sqlite3, time
 from contextlib import contextmanager
 from pathlib import Path
 from fastapi import FastAPI, Request, HTTPException, UploadFile, File, Form
-from fastapi.responses import FileResponse, Response, JSONResponse
+from fastapi.responses import FileResponse, Response, JSONResponse, HTMLResponse, RedirectResponse
+from html import escape
+from urllib.parse import quote
 from fastapi.staticfiles import StaticFiles
 from layout import render
 ROOT=Path(__file__).parent
@@ -58,12 +60,44 @@ def obj(row):
 def set_cookie(response,c,sid):
     t=secret();c.execute("INSERT INTO session VALUES(?,?,?)",(digest(t),sid,now()+86400))
     response.set_cookie("xg_session",t,httponly=True,samesite="strict",secure=os.environ.get("XEROX_HTTPS")=="1",max_age=86400)
+def safe_next(value):
+    return value if isinstance(value,str) and re.fullmatch(r"/(?:owner|s/[a-z0-9-]+)?",value) else "/owner"
+
+def demo_cookie():
+    stamp=str(now())
+    return stamp+"."+hmac.new(DEMO_ACCESS.encode(),stamp.encode(),hashlib.sha256).hexdigest()
+
+def valid_demo_cookie(value):
+    try:
+        stamp,mac=value.split(".",1)
+        return 0<=now()-int(stamp)<43200 and hmac.compare_digest(mac,hmac.new(DEMO_ACCESS.encode(),stamp.encode(),hashlib.sha256).hexdigest())
+    except (ValueError,TypeError):
+        return False
+
+def access_html(next_path,error=""):
+    body="""<!doctype html><html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Xerox Go demo access</title><style>body{margin:0;background:#f5f7f9;color:#142638;font:16px system-ui;display:grid;min-height:100dvh;place-items:center}main{box-sizing:border-box;width:min(92vw,440px);background:white;border:1px solid #d9e2e9;border-radius:18px;padding:24px}h1{font-size:30px;letter-spacing:-1px}p{color:#506477;line-height:1.5}input,button{box-sizing:border-box;width:100%;padding:14px;border-radius:9px;font:inherit;margin-top:9px}input{border:1px solid #b9c9d4}button{border:0;color:white;background:#146b68;font-weight:700}small{color:#a32926}</style><main><h1>Xerox Go</h1><p>Enter your private demo access code. Use fictional print files only.</p><form method="post" action="/access"><input type="hidden" name="next_path" value="__NEXT__"><label>Demo access code<input name="code" placeholder="Paste your access code" type="password" autocomplete="off" required autofocus></label><small>__ERROR__</small><button>Continue</button></form><p>Then register or sign in to your shop account.</p></main></html>"""
+    return HTMLResponse(body.replace("__NEXT__",escape(safe_next(next_path),quote=True)).replace("__ERROR__",escape(error)),headers={"Cache-Control":"no-store","X-Frame-Options":"DENY","Referrer-Policy":"no-referrer"})
+
+@app.get("/access")
+def access_page(next_path:str="/owner"):
+    return access_html(next_path)
+
+@app.post("/access")
+def enter_access(code:str=Form(...),next_path:str=Form("/owner")):
+    if not DEMO_ACCESS or not hmac.compare_digest(code.strip().encode(),DEMO_ACCESS.encode()):
+        return access_html(next_path,"Code not accepted. Check and paste again.")
+    response=RedirectResponse(safe_next(next_path),status_code=303)
+    response.set_cookie("xg_demo_access",demo_cookie(),httponly=True,samesite="strict",secure=os.environ.get("XEROX_HTTPS")=="1",max_age=43200)
+    return response
+
 @app.middleware("http")
 async def protect(r,call_next):
-    if DEMO_ACCESS and r.url.path!="/healthz" and not r.url.path.startswith("/api/agent/"):
+    if DEMO_ACCESS and r.url.path not in ("/healthz","/access") and not r.url.path.startswith("/api/agent/"):
         expected="Basic "+base64.b64encode(("demo:"+DEMO_ACCESS).encode()).decode()
-        if not hmac.compare_digest(r.headers.get("authorization",""),expected):
-            return Response("Protected fictional-data demo.",401,headers={"WWW-Authenticate":'Basic realm="Xerox Go Demo"',"Cache-Control":"no-store"})
+        if not valid_demo_cookie(r.cookies.get("xg_demo_access","")) and not hmac.compare_digest(r.headers.get("authorization",""),expected):
+            if r.method=="GET" and re.fullmatch(r"/(?:owner|s/[a-z0-9-]+)?",r.url.path):
+                return RedirectResponse("/access?next_path="+quote(safe_next(r.url.path),safe=""),status_code=303)
+            return JSONResponse({"detail":"Enter the private demo code first."},401,headers={"Cache-Control":"no-store"})
     if r.method not in ("GET","HEAD"):
         origin=r.headers.get("origin")
         if origin and origin.rstrip("/") != os.environ.get("XEROX_PUBLIC_URL",str(r.base_url).rstrip("/")).rstrip("/"):
