@@ -16,3 +16,5 @@ This isolated feature branch is a functional local demo. **Do not expose it publ
 - The local QR points to the local server, not a public hosted URL. A public production deployment requires HTTPS and a configured public URL.
 - Initial settings/preview and real printer hard margins can differ; validate on the actual shop printer before accepting customer jobs.
 - Test with `python -m unittest discover -s tests -v`.
+
+UI review follows [Unslop by Damir Sokolovsky](https://github.com/heydamir/unslop), CC BY 4.0.
