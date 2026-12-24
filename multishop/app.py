@@ -210,6 +210,14 @@ def dashboard(r:Request):
     with db() as c:
         cleanup(c);s=owner(c,r); rows=c.execute("SELECT * FROM job WHERE shop=? AND state!='preview' ORDER BY created DESC LIMIT 50",(s["id"],)).fetchall()
         return {"name":s["name"],"slug":s["slug"],"customer_path":customer_path(s["slug"]),"logo":s["logo"],"agent_online":s["heartbeat"]>now()-20,"agent_kind":s["agent_kind"],"live_print_enabled":LIVE_PRINT,"printers":json.loads(s["printer_options"] or "[]"),"selected_printer":s["selected_printer"],"jobs":[obj(j) for j in rows]}
+@app.post("/api/owner/profile")
+def update_profile(r:Request,data:dict):
+    name=data.get("name")
+    if not isinstance(name,str) or not 2<=len(name.strip())<=60 or any(ord(ch)<32 for ch in name):err("Enter a shop name of 2 to 60 characters.")
+    with db() as c:
+        owner_row=owner(c,r)
+        c.execute("UPDATE shop SET name=? WHERE id=?",(name.strip(),owner_row["id"]))
+        return {"name":name.strip(),"customer_path":customer_path(owner_row["slug"])}
 @app.post("/api/owner/logo")
 def logo(r:Request, data:dict):
     from PIL import Image

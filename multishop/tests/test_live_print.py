@@ -56,3 +56,15 @@ class LivePrint(unittest.TestCase):
     def test_live_disabled_default(self):
         with patch("app.LIVE_PRINT",False):
             self.assertEqual(TestClient(app).post("/api/owner/pair-live",json={}).status_code,409)
+    def test_edit_branding_preserves_shop_link(self):
+        a,b=TestClient(app),TestClient(app)
+        for c,name in ((a,"Branding Alpha"),(b,"Branding Beta")):
+            self.assertEqual(c.post("/api/register",json={"name":name,"email":name.replace(" ","").lower()+"@example.invalid","password":"local-test-password-123"}).status_code,200)
+        before=a.get("/api/owner").json()
+        self.assertEqual(a.post("/api/owner/profile",json={"name":"City Print Centre"}).status_code,200)
+        after=a.get("/api/owner").json()
+        self.assertEqual(after["name"],"City Print Centre")
+        self.assertEqual(before["customer_path"],after["customer_path"])
+        self.assertEqual(a.get("/api/shop/"+after["slug"]).json()["name"],"City Print Centre")
+        self.assertEqual(b.get("/api/owner").json()["name"],"Branding Beta")
+        self.assertEqual(a.post("/api/owner/profile",json={"name":"\n"}).status_code,400)
