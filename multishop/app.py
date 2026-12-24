@@ -52,6 +52,12 @@ CREATE TABLE IF NOT EXISTS session(token TEXT PRIMARY KEY, shop TEXT, expires IN
 CREATE TABLE IF NOT EXISTS job(id TEXT PRIMARY KEY, shop TEXT, ticket TEXT UNIQUE, state TEXT, pages INTEGER, settings TEXT, pdf BLOB, thumbnails TEXT, created INTEGER, updated INTEGER);
 CREATE INDEX IF NOT EXISTS job_shop ON job(shop,state,created);
 """)
+# Keep the fictional test shop's link stable across free-hosting restarts.
+# Credentials are supplied as Render secrets, never committed.
+if os.environ.get("XEROX_SAMPLE_SHOP_EMAIL") and os.environ.get("XEROX_SAMPLE_SHOP_PASSWORD") and os.environ.get("XEROX_SAMPLE_SHOP_SLUG"):
+    with db() as c:
+        if not c.execute("SELECT id FROM shop WHERE email=? OR slug=?",(os.environ["XEROX_SAMPLE_SHOP_EMAIL"],os.environ["XEROX_SAMPLE_SHOP_SLUG"])).fetchone():
+            c.execute("INSERT INTO shop(id,slug,name,email,password) VALUES(?,?,?,?,?)",(secrets.token_hex(12),os.environ["XEROX_SAMPLE_SHOP_SLUG"],"Sample Print Shop",os.environ["XEROX_SAMPLE_SHOP_EMAIL"],pw_hash(os.environ["XEROX_SAMPLE_SHOP_PASSWORD"])))
 def err(msg,code=400): raise HTTPException(code,msg)
 def cleanup(c):
     t=now()

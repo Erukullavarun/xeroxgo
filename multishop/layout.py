@@ -3,7 +3,7 @@ import io, math
 import fitz
 from PIL import Image, ImageOps
 
-PAPERS = {"A4": (210, 297), "A5": (148, 210), "Letter": (215.9, 279.4), "Legal": (215.9, 355.6), "4x6": (101.6, 152.4)}
+PAPERS = {"A4": (210, 297), "A5": (148, 210), "A6": (105,148), "B5": (176,250), "Letter": (215.9, 279.4), "Legal": (215.9, 355.6), "4x6": (101.6, 152.4)}
 DPI = 200
 MAX_PAGES = 40
 MAX_PIXELS = 25_000_000
@@ -38,7 +38,12 @@ def validate_settings(s):
     fit=s.get("fit","fit")
     if fit not in ("fit","fill"): raise ValueError("Choose fit or fill.")
     margin=finite(s.get("margin"),3,20,5)
-    return dict(paper=paper,per_sheet=n,copies=copies,color=color,orientation=orientation,fit=fit,margin=margin)
+    mode=s.get("mode","documents")
+    if mode not in ("documents","photos","collage","passport"):raise ValueError("Choose a print mode.")
+    preset=s.get("photo_count",6)
+    if type(preset) is not int or not 1<=preset<=24:raise ValueError("Choose 1 to 24 passport photos.")
+    photo_width=finite(s.get("photo_width"),15,100,35); photo_height=finite(s.get("photo_height"),15,150,45)
+    return dict(paper=paper,per_sheet=n,copies=copies,color=color,orientation=orientation,fit=fit,margin=margin,mode=mode,photo_count=preset,photo_width=photo_width,photo_height=photo_height)
 
 def source_pages(name, data, selection="all"):
     if data[:5] == b"%PDF-":
@@ -76,6 +81,7 @@ def render(files, settings, adjustments=None):
     n=s["per_sheet"]; cols=1 if n==1 else 2; rows=math.ceil(n/cols)
     cw=(W-2*margin-(cols-1)*gap)//cols; ch=(H-2*margin-(rows-1)*gap)//rows
     if cw<1 or ch<1: raise ValueError("Margins are too large.")
+    if s["mode"]=="passport": return render_passport(files,s,adjustments,width,height,W,H,margin,gap)
     pdf=fitz.open(); thumbs=[]; sheet=None; i=0
     try:
         for fileidx,(name,data) in enumerate(files):
@@ -123,3 +129,31 @@ def add_sheet(pdf, thumbs, sheet, width, height):
     thumb=sheet.copy();thumb.thumbnail((680,940))
     raw=io.BytesIO();thumb.save(raw,format="JPEG",quality=84)
     thumbs.append(raw.getvalue())
+
+def render_passport(files,s,adjustments,width,height,W,H,margin,gap):
+    if len(files)!=1 or files[0][1][:5]==b"%PDF-":raise ValueError("Choose one photo for passport mode.")
+    img=next(source_pages(*files[0]))
+    opts=adjustments[0] if adjustments and isinstance(adjustments[0],dict) else {}
+    if opts.get("rotate") in (90,180,270):img=img.rotate(-opts["rotate"],expand=True)
+    cw=round(s["photo_width"]*DPI/25.4);ch=round(s["photo_height"]*DPI/25.4)
+    cols=(W-2*margin+gap)//(cw+gap);rows=(H-2*margin+gap)//(ch+gap)
+    if not cols or not rows: raise ValueError("Photo size does not fit paper.")
+    per=cols*rows;pdf=fitz.open();thumbs=[]
+    try:
+        zoom=finite(opts.get("zoom"),.2,3,1)
+        x=finite(opts.get("x"),-1,1,0);y=finite(opts.get("y"),-1,1,0)
+        dx,dy,dw,dh=geometry(img.width,img.height,cw,ch,"fill",zoom,x,y)
+        cell=Image.new("RGB",(cw,ch),"white"); x0,y0=max(dx,0),max(dy,0);x1,y1=min(cw,dx+dw),min(ch,dy+dh)
+        if x1>x0 and y1>y0:
+            box=((x0-dx)*img.width/dw,(y0-dy)*img.height/dh,(x1-dx)*img.width/dw,(y1-dy)*img.height/dh)
+            part=img.resize((x1-x0,y1-y0),Image.Resampling.LANCZOS,box=box)
+            if s["color"]=="mono":part=ImageOps.grayscale(part).convert("RGB")
+            cell.paste(part,(x0,y0))
+        for k in range(s["photo_count"]):
+            slot=k%per
+            if slot==0:sheet=Image.new("RGB",(W,H),"white")
+            sheet.paste(cell,(margin+(slot%cols)*(cw+gap),margin+(slot//cols)*(ch+gap)))
+            if slot==per-1 or k==s["photo_count"]-1:add_sheet(pdf,thumbs,sheet,width,height)
+        if len(thumbs)*s["copies"]>100:raise ValueError("Too many sheets.")
+        return pdf.tobytes(garbage=4,deflate=True),thumbs,s
+    finally:pdf.close()
