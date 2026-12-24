@@ -29,7 +29,7 @@ def geometry(iw, ih, w, h, mode="fit", zoom=1, x=0, y=0):
 def validate_settings(s):
     if not isinstance(s, dict): raise ValueError("Choose the print settings.")
     paper=s.get("paper","A4")
-    if paper not in PAPERS: raise ValueError("Unsupported paper.")
+    if paper!="A4": raise ValueError("A4 paper only.")
     n=s.get("per_sheet",1)
     if type(n) is not int or n not in (1,2,3,4,6): raise ValueError("Choose 1, 2, 3, 4 or 6 per sheet.")
     copies=s.get("copies",1)
@@ -42,7 +42,7 @@ def validate_settings(s):
     if fit not in ("fit","fill"): raise ValueError("Choose fit or fill.")
     margin=finite(s.get("margin"),3,20,5)
     mode=s.get("mode","documents")
-    if mode not in ("documents","photos","collage","passport"):raise ValueError("Choose a print mode.")
+    if mode not in ("documents","photos","collage"):raise ValueError("Choose a print mode.")
     preset=s.get("photo_count",6)
     if type(preset) is not int or not 1<=preset<=24:raise ValueError("Choose 1 to 24 passport photos.")
     photo_width=finite(s.get("photo_width"),15,100,35); photo_height=finite(s.get("photo_height"),15,150,45)

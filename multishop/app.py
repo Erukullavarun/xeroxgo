@@ -13,6 +13,7 @@ DB=os.environ.get("XEROX_DEMO_DB", str(ROOT/"data/demo.sqlite"))
 Path(DB).parent.mkdir(parents=True,exist_ok=True)
 app=FastAPI(title="Xerox Go demo",docs_url=None,redoc_url=None)
 DEMO_ACCESS=os.environ.get("XEROX_DEMO_ACCESS","")
+LIVE_PRINT=os.environ.get("XEROX_LIVE_PRINT")=="1" and bool(DEMO_ACCESS)
 if os.environ.get("RENDER") and not DEMO_ACCESS:
     raise RuntimeError("Protected demo requires an access password.")
 _rate_lock=threading.Lock()
@@ -53,6 +54,12 @@ CREATE TABLE IF NOT EXISTS session(token TEXT PRIMARY KEY, shop TEXT, expires IN
 CREATE TABLE IF NOT EXISTS job(id TEXT PRIMARY KEY, shop TEXT, ticket TEXT UNIQUE, state TEXT, pages INTEGER, settings TEXT, pdf BLOB, thumbnails TEXT, created INTEGER, updated INTEGER);
 CREATE INDEX IF NOT EXISTS job_shop ON job(shop,state,created);
 """)
+# Existing demo databases are upgraded without dropping or replacing records.
+with db() as c:
+    for table,columns in (("shop",(("agent_kind","TEXT DEFAULT 'demo'"),("printer_options","TEXT DEFAULT '[]'"),("selected_printer","TEXT"))),("job",(("print_mode","TEXT DEFAULT 'demo'"),("printer_name","TEXT")))):
+        present={row["name"] for row in c.execute("PRAGMA table_info("+table+")")}
+        for column,definition in columns:
+            if column not in present:c.execute("ALTER TABLE "+table+" ADD COLUMN "+column+" "+definition)
 # Keep the fictional test shop's link stable across free-hosting restarts.
 # Credentials are supplied as Render secrets, never committed.
 if os.environ.get("XEROX_SAMPLE_SHOP_EMAIL") and os.environ.get("XEROX_SAMPLE_SHOP_PASSWORD") and os.environ.get("XEROX_SAMPLE_SHOP_SLUG"):
@@ -78,7 +85,7 @@ def customer(c,slug,ticket):
     if not row: err("Tracking ID not found.",404)
     return row
 def obj(row):
-    return {**{k:row[k] for k in ("id","state","pages","created","updated")},"settings":json.loads(row["settings"]),"preview_available":bool(row["thumbnails"])}
+    return {**{k:row[k] for k in ("id","state","pages","created","updated","print_mode","printer_name")},"settings":json.loads(row["settings"]),"preview_available":bool(row["thumbnails"])}
 def set_cookie(response,c,sid):
     t=secret();c.execute("INSERT INTO session VALUES(?,?,?)",(digest(t),sid,now()+86400))
     response.set_cookie("xg_session",t,httponly=True,samesite="strict",secure=os.environ.get("XEROX_HTTPS")=="1",max_age=86400)
@@ -202,7 +209,7 @@ def logout(r:Request):
 def dashboard(r:Request):
     with db() as c:
         cleanup(c);s=owner(c,r); rows=c.execute("SELECT * FROM job WHERE shop=? AND state!='preview' ORDER BY created DESC LIMIT 50",(s["id"],)).fetchall()
-        return {"name":s["name"],"slug":s["slug"],"customer_path":customer_path(s["slug"]),"logo":s["logo"],"agent_online":s["heartbeat"]>now()-20,"jobs":[obj(j) for j in rows]}
+        return {"name":s["name"],"slug":s["slug"],"customer_path":customer_path(s["slug"]),"logo":s["logo"],"agent_online":s["heartbeat"]>now()-20,"agent_kind":s["agent_kind"],"live_print_enabled":LIVE_PRINT,"printers":json.loads(s["printer_options"] or "[]"),"selected_printer":s["selected_printer"],"jobs":[obj(j) for j in rows]}
 @app.post("/api/owner/logo")
 def logo(r:Request, data:dict):
     from PIL import Image
@@ -244,7 +251,7 @@ def preview(r:Request,slug:str, settings:str=Form(...), adjustments:str=Form("[]
     if len(pdf)>25*1024*1024:err("Prepared file exceeds the demo size limit.")
     ticket=secret();jid=secrets.token_hex(8);t=now(); thumbs=[base64.b64encode(x).decode() for x in thumbs]
     with db() as c:
-        c.execute("INSERT INTO job VALUES(?,?,?,?,?,?,?,?,?,?)",(jid,sid,digest(ticket),"preview",len(thumbs),json.dumps(opts),pdf,json.dumps(thumbs),t,t))
+        c.execute("INSERT INTO job(id,shop,ticket,state,pages,settings,pdf,thumbnails,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?)",(jid,sid,digest(ticket),"preview",len(thumbs),json.dumps(opts),pdf,json.dumps(thumbs),t,t))
     return {"tracking":ticket,"id":jid,"pages":len(thumbs),"thumbnails":thumbs,"settings":opts}
 @app.post("/api/shop/{slug}/submit")
 def submit(slug:str,data:dict):
@@ -266,30 +273,38 @@ def action(jid:str,action:str,r:Request):
     with db() as c:
         cleanup(c);s=owner(c,r);j=c.execute("SELECT * FROM job WHERE id=? AND shop=?",(jid,s["id"])).fetchone()
         if not j:err("Order not found.",404)
-        states={"print":("waiting","approved"),"ready":("demo_printed","ready"),"cancel":("waiting","cancelled")}
+        states={"print":("waiting","approved"),"ready":(("sent_to_printer" if j["print_mode"]=="live" else "demo_printed"),"ready"),"cancel":("waiting","cancelled")}
         if action not in states:err("Unknown action.",404)
         before,after=states[action]
         if j["state"]==after:return obj(j)
         if j["state"]!=before:err("Order status has changed.",409)
-        if action=="print" and s["heartbeat"]<=now()-20:err("Connect the demo printer agent first.",409)
-        c.execute("UPDATE job SET state=?,updated=? WHERE id=? AND shop=? AND state=?",(after,now(),jid,s["id"],before))
+        if action=="print":
+            if s["heartbeat"]<=now()-20:err("Connect the printer agent first.",409)
+            kind=s["agent_kind"]
+            selected=None
+            if kind=="live":
+                if not LIVE_PRINT:err("Real printer connection is not enabled.",409)
+                selected=s["selected_printer"]
+                if not selected or selected not in json.loads(s["printer_options"] or "[]"):err("Choose an available printer first.",409)
+            c.execute("UPDATE job SET state=?,updated=?,print_mode=?,printer_name=? WHERE id=? AND shop=? AND state=?",(after,now(),kind,selected,jid,s["id"],before))
+        else:c.execute("UPDATE job SET state=?,updated=? WHERE id=? AND shop=? AND state=?",(after,now(),jid,s["id"],before))
         return obj(c.execute("SELECT * FROM job WHERE id=?",(jid,)).fetchone())
 @app.post("/api/owner/pair")
 def pair(r:Request):
     with db() as c:
-        s=owner(c,r);key=secret();c.execute("UPDATE shop SET agent=?,heartbeat=0 WHERE id=?",(digest(key),s["id"]));return {"agent_key":key}
-def agent(c,r):
+        s=owner(c,r);key=secret();c.execute("UPDATE shop SET agent=?,heartbeat=0,agent_kind='demo',printer_options='[]',selected_printer=NULL WHERE id=?",(digest(key),s["id"]));return {"agent_key":key}
+def agent(c,r,kind="demo"):
     auth=r.headers.get("authorization","")
     if not auth.startswith("Bearer "):err("Agent not paired.",401)
     s=c.execute("SELECT * FROM shop WHERE agent=?",(digest(auth[7:]),)).fetchone()
-    if not s:err("Agent not paired.",401)
+    if not s or s["agent_kind"]!=kind:err("Agent not paired.",401)
     c.execute("UPDATE shop SET heartbeat=? WHERE id=?",(now(),s["id"]))
     return s
 @app.post("/api/agent/claim")
 def claim(r:Request):
     with db() as c:
         cleanup(c);s=agent(c,r)
-        j=c.execute("SELECT * FROM job WHERE shop=? AND state='approved' AND pdf IS NOT NULL ORDER BY created LIMIT 1",(s["id"],)).fetchone()
+        j=c.execute("SELECT * FROM job WHERE shop=? AND state='approved' AND print_mode='demo' AND pdf IS NOT NULL ORDER BY created LIMIT 1",(s["id"],)).fetchone()
         if not j:return {"job":None}
         c.execute("UPDATE job SET state='claimed',updated=? WHERE id=? AND state='approved'",(now(),j["id"]))
         return {"job":{**obj(j),"pdf":base64.b64encode(j["pdf"]).decode()}}
@@ -297,11 +312,63 @@ def claim(r:Request):
 def report(jid:str,r:Request,data:dict):
     if data.get("state") not in ("demo_printed","review"):err("Invalid demo result.")
     with db() as c:
-        s=agent(c,r);j=c.execute("SELECT * FROM job WHERE id=? AND shop=?",(jid,s["id"])).fetchone()
+        s=agent(c,r);j=c.execute("SELECT * FROM job WHERE id=? AND shop=? AND print_mode='demo'",(jid,s["id"])).fetchone()
         if not j:err("Job not found.",404)
         state=data["state"]
         if j["state"]==state:return obj(j)
         if j["state"]!="claimed":err("Job not claimed.",409)
+        c.execute("UPDATE job SET state=?,updated=? WHERE id=?",(state,now(),jid))
+        return obj(c.execute("SELECT * FROM job WHERE id=?",(jid,)).fetchone())
+@app.post("/api/owner/pair-live")
+def pair_live(r:Request):
+    if not LIVE_PRINT:err("Real printer pairing is disabled in this demo.",409)
+    with db() as c:
+        s=owner(c,r)
+        key=secret()
+        c.execute("UPDATE shop SET agent=?,heartbeat=0,agent_kind='live',printer_options='[]',selected_printer=NULL WHERE id=?",(digest(key),s["id"]))
+        return {"agent_key":key}
+@app.post("/api/agent/live-heartbeat")
+def live_heartbeat(r:Request,data:dict):
+    if not LIVE_PRINT:err("Real printer connection disabled.",409)
+    names=data.get("printers")
+    if not isinstance(names,list) or len(names)>50 or any(not isinstance(n,str) or not 1<=len(n)<=200 or any(ord(ch)<32 for ch in n) for n in names):
+        err("Invalid printer inventory.")
+    names=list(dict.fromkeys(names))
+    with db() as c:
+        s=agent(c,r,"live")
+        selected=s["selected_printer"] if s["selected_printer"] in names else None
+        c.execute("UPDATE shop SET printer_options=?,selected_printer=? WHERE id=?",(json.dumps(names),selected,s["id"]))
+        return {"selected_printer":selected}
+@app.post("/api/owner/select-printer")
+def select_printer(r:Request,data:dict):
+    if not LIVE_PRINT:err("Real printer connection disabled.",409)
+    with db() as c:
+        s=owner(c,r);name=data.get("printer")
+        if s["agent_kind"]!="live" or s["heartbeat"]<=now()-20 or name not in json.loads(s["printer_options"] or "[]"):
+            err("Choose a connected printer.",409)
+        c.execute("UPDATE shop SET selected_printer=? WHERE id=?",(name,s["id"]))
+        return {"selected_printer":name}
+@app.post("/api/agent/live-claim")
+def live_claim(r:Request):
+    if not LIVE_PRINT:err("Real printer connection disabled.",409)
+    with db() as c:
+        cleanup(c);s=agent(c,r,"live")
+        j=c.execute("SELECT * FROM job WHERE shop=? AND state='approved' AND print_mode='live' AND pdf IS NOT NULL ORDER BY created LIMIT 1",(s["id"],)).fetchone()
+        if not j:return {"job":None}
+        if not j["printer_name"] or j["printer_name"] not in json.loads(s["printer_options"] or "[]"):
+            c.execute("UPDATE job SET state='review',updated=? WHERE id=?",(now(),j["id"]));return {"job":None}
+        c.execute("UPDATE job SET state='claimed',updated=? WHERE id=? AND state='approved'",(now(),j["id"]))
+        return {"job":{**obj(j),"pdf":base64.b64encode(j["pdf"]).decode()}}
+@app.post("/api/agent/live-report/{jid}")
+def live_report(jid:str,r:Request,data:dict):
+    if not LIVE_PRINT:err("Real printer connection disabled.",409)
+    state=data.get("state")
+    if state not in ("sent_to_printer","review"):err("Invalid printer status.")
+    with db() as c:
+        s=agent(c,r,"live");j=c.execute("SELECT * FROM job WHERE id=? AND shop=? AND print_mode='live'",(jid,s["id"])).fetchone()
+        if not j:err("Job not found.",404)
+        if j["state"]==state:return obj(j)
+        if j["state"]!="claimed":err("Job not claimed. Check the local spooler before retrying.",409)
         c.execute("UPDATE job SET state=?,updated=? WHERE id=?",(state,now(),jid))
         return obj(c.execute("SELECT * FROM job WHERE id=?",(jid,)).fetchone())
 app.mount("/static",StaticFiles(directory=ROOT/"public"),name="static")

@@ -4,7 +4,7 @@ Only approved cloud jobs are claimed. This bridge never automatically retries an
 ambiguous print, and a spooler submission is not proof of physical output.
 """
 import argparse, base64, getpass, json, time, urllib.request, urllib.parse
-from layout import PAPERS
+PAPERS={"A4":(210,297)}
 
 def request(url, data=None, headers=None, method=None):
     h=dict(headers or {})
@@ -16,7 +16,9 @@ def request(url, data=None, headers=None, method=None):
 def local_submit(base,printer_name,job,call=request):
     pdf=base64.b64decode(job["pdf"],validate=True)
     if not pdf.startswith(b"%PDF-"):raise ValueError("Not a valid prepared PDF")
-    printers=call(base+"/api/printers")["printers"]
+    snapshot=call(base+"/api/printers")
+    if snapshot.get("demo") is not False:raise RuntimeError("Switch the local kiosk to real Windows printer mode first.")
+    printers=snapshot["printers"]
     printer=next((p for p in printers if p["name"]==printer_name),None)
     if not printer:raise RuntimeError("Configured printer is offline or not allowed")
     settings=job["settings"]; width,height=PAPERS[settings["paper"]]
@@ -34,7 +36,7 @@ def local_submit(base,printer_name,job,call=request):
     return {"local_id":ticket["id"],"local_token":ticket["token"],"local_state":result["state"]}
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument("--cloud",required=True);p.add_argument("--printer",required=True);p.add_argument("--local",default="http://127.0.0.1:8787");args=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument("--cloud",required=True);p.add_argument("--local",default="http://127.0.0.1:8787");args=p.parse_args()
     if urllib.parse.urlparse(args.cloud).scheme!="https":raise SystemExit("HTTPS cloud URL required.")
     if args.local!="http://127.0.0.1:8787":raise SystemExit("Use the local loopback kiosk.")
     key=getpass.getpass("Private agent key: ");h={"Authorization":"Bearer "+key}
@@ -42,9 +44,14 @@ def main():
     while True:
         job=None
         try:
+            snapshot=request(args.local+"/api/printers")
+            if snapshot.get("demo") is not False:raise RuntimeError("Switch the local kiosk to real Windows printer mode first.")
+            local_printers=snapshot["printers"]
+            names=[printer["name"] for printer in local_printers if printer.get("name")]
+            request(args.cloud.rstrip("/")+"/api/agent/live-heartbeat",{"printers":names},h)
             response=request(args.cloud.rstrip("/")+"/api/agent/live-claim",{},h);job=response.get("job")
             if job:
-                local=local_submit(args.local,args.printer,job)
+                local=local_submit(args.local,job["printer_name"],job)
                 for _ in range(90):
                     if local["local_state"] in ("submitted","printing","released","demo"):break
                     if local["local_state"] in ("failed","review","cancelled","expired","attention"):break
