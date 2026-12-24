@@ -1,4 +1,4 @@
-import base64, hashlib, hmac, io, json, os, re, secrets, sqlite3, time
+import base64, hashlib, hmac, io, json, os, re, secrets, sqlite3, time, threading
 from contextlib import contextmanager
 from pathlib import Path
 from fastapi import FastAPI, Request, HTTPException, UploadFile, File, Form
@@ -14,6 +14,21 @@ app=FastAPI(title="Xerox Go demo",docs_url=None,redoc_url=None)
 DEMO_ACCESS=os.environ.get("XEROX_DEMO_ACCESS","")
 if os.environ.get("RENDER") and not DEMO_ACCESS:
     raise RuntimeError("Protected demo requires an access password.")
+_rate_lock=threading.Lock()
+_rate={}
+_render_slots=threading.BoundedSemaphore(2)
+def throttle(key,limit,window):
+    t=time.monotonic()
+    with _rate_lock:
+        if len(_rate)>2000:
+            for k,(_,expires) in list(_rate.items()):
+                if expires<=t: _rate.pop(k,None)
+        if key not in _rate and len(_rate)>=2500:
+            err("Demo is busy. Try again later.",429)
+        count,expires=_rate.get(key,(0,t+window))
+        if expires<=t: count,expires=0,t+window
+        if count>=limit: err("Too many requests. Try again later.",429)
+        _rate[key]=(count+1,expires)
 def now(): return int(time.time())
 def secret(): return secrets.token_urlsafe(24)
 def digest(s): return hashlib.sha256(s.encode()).hexdigest()
@@ -83,7 +98,8 @@ def access_page(next_path:str="/owner"):
     return access_html(next_path)
 
 @app.post("/access")
-def enter_access(code:str=Form(...),next_path:str=Form("/owner")):
+def enter_access(r:Request,code:str=Form(...),next_path:str=Form("/owner")):
+    throttle(("access",r.client.host if r.client else "unknown"),12,60)
     if not DEMO_ACCESS or not hmac.compare_digest(code.strip().encode(),DEMO_ACCESS.encode()):
         return access_html(next_path,"Code not accepted. Check and paste again.")
     response=RedirectResponse(safe_next(next_path),status_code=303)
@@ -99,11 +115,20 @@ async def protect(r,call_next):
                 return RedirectResponse("/access?next_path="+quote(safe_next(r.url.path),safe=""),status_code=303)
             return JSONResponse({"detail":"Enter the private demo code first."},401,headers={"Cache-Control":"no-store"})
     if r.method not in ("GET","HEAD"):
+        max_body=22*1024*1024 if r.url.path.endswith("/preview") else 500_000
+        length=r.headers.get("content-length")
+        try:
+            if length is not None and (int(length)<0 or int(length)>max_body):
+                return JSONResponse({"detail":"Request exceeds the demo upload limit."},413)
+            if r.url.path.endswith("/preview") and length is None:
+                return JSONResponse({"detail":"Upload length is required."},411)
+        except ValueError:
+            return JSONResponse({"detail":"Invalid request length."},400)
         origin=r.headers.get("origin")
         if r.url.path != "/access" and origin and origin.rstrip("/") != os.environ.get("XEROX_PUBLIC_URL",str(r.base_url).rstrip("/")).rstrip("/") and r.headers.get("sec-fetch-site") != "same-origin":
             return JSONResponse({"detail":"Invalid request origin."},403)
     response=await call_next(r)
-    response.headers.update({"Cache-Control":"no-store","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer","X-Frame-Options":"DENY"})
+    response.headers.update({"Cache-Control":"no-store","X-Content-Type-Options":"nosniff","Referrer-Policy":"no-referrer","X-Frame-Options":"DENY","Content-Security-Policy":"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"})
     return response
 @app.get("/healthz")
 def health(): return {"ok":True,"mode":"fictional-data demo"}
@@ -112,17 +137,20 @@ def health(): return {"ok":True,"mode":"fictional-data demo"}
 @app.get("/s/{slug}")
 def index(slug=None): return FileResponse(ROOT/"public/index.html")
 @app.post("/api/register")
-def register(data:dict):
+def register(r:Request,data:dict):
+    throttle(("register",r.client.host if r.client else "unknown"),8,300)
     name=str(data.get("name","")).strip(); email=str(data.get("email","")).strip().lower(); p=data.get("password","")
     if not 2<=len(name)<=60 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email) or len(email)>150 or not isinstance(p,str) or not 12<=len(p)<=128: err("Enter a shop name, valid email and 12-character password.")
     sid=secrets.token_hex(12); slug=(re.sub(r'[^a-z0-9]+','-',name.lower()).strip('-')[:35] or "shop")+"-"+secrets.token_hex(3)
     with db() as c:
+        if c.execute("SELECT COUNT(*) FROM shop").fetchone()[0]>=20:err("This demo supports up to 20 sample shops.",429)
         try: c.execute("INSERT INTO shop(id,slug,name,email,password) VALUES(?,?,?,?,?)",(sid,slug,name,email,pw_hash(p)))
         except sqlite3.IntegrityError: err("Account already exists.",409)
         response=JSONResponse({"name":name,"slug":slug});set_cookie(response,c,sid)
         return response
 @app.post("/api/login")
-def login(data:dict):
+def login(r:Request,data:dict):
+    throttle(("login",r.client.host if r.client else "unknown"),12,300)
     e=str(data.get("email","")).strip().lower();p=data.get("password","")
     if not isinstance(p,str) or len(p)>128: err("Invalid login.",401)
     with db() as c:
@@ -155,7 +183,9 @@ def shop(slug:str):
         if not s:err("Shop not found.",404)
         return dict(s)
 @app.post("/api/shop/{slug}/preview")
-def preview(slug:str, settings:str=Form(...), adjustments:str=Form("[]"), files:list[UploadFile]=File(...)):
+def preview(r:Request,slug:str, settings:str=Form(...), adjustments:str=Form("[]"), files:list[UploadFile]=File(...)):
+    throttle(("preview",r.client.host if r.client else "unknown",slug),12,300)
+    if len(settings)>5000 or len(adjustments)>20000:err("Print settings too large.")
     if not 1<=len(files)<=12:err("Choose 1–12 files.")
     with db() as c:
         cleanup(c);s=c.execute("SELECT id FROM shop WHERE slug=?",(slug,)).fetchone()
@@ -167,8 +197,11 @@ def preview(slug:str, settings:str=Form(...), adjustments:str=Form("[]"), files:
         b=f.file.read(10*1024*1024+1);size+=len(b)
         if not b or len(b)>10*1024*1024 or size>20*1024*1024:err("Upload up to 10 MB per file and 20 MB per order.")
         parts.append((f.filename,b))
-    try: pdf,thumbs,opts=render(parts,json.loads(settings),json.loads(adjustments))
-    except Exception: err("Could not render these files or settings. Use valid unlocked PDFs or images.",422)
+    if not _render_slots.acquire(blocking=False):err("Preview station busy. Try again shortly.",429)
+    try:
+        try: pdf,thumbs,opts=render(parts,json.loads(settings),json.loads(adjustments))
+        except Exception: err("Could not render these files or settings. Use valid unlocked PDFs or images.",422)
+    finally: _render_slots.release()
     if len(pdf)>25*1024*1024:err("Prepared file exceeds the demo size limit.")
     ticket=secret();jid=secrets.token_hex(8);t=now(); thumbs=[base64.b64encode(x).decode() for x in thumbs]
     with db() as c:
