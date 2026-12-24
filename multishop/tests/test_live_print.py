@@ -38,7 +38,20 @@ class LivePrint(unittest.TestCase):
             self.assertIsNone(guest.post("/api/agent/live-claim",headers=h,json={}).json()["job"])
             self.assertEqual(guest.post("/api/agent/live-report/"+j["id"],json={"state":"sent_to_printer"},headers=h2).status_code,404)
             self.assertEqual(guest.post("/api/agent/live-report/"+j["id"],json={"state":"sent_to_printer"},headers=h).status_code,200)
+            self.assertEqual(a.get("/api/owner").json()["print_summary"]["mono"],0)
             self.assertEqual(a.post("/api/owner/job/"+j["id"]+"/ready",json={}).json()["state"],"ready")
+            self.assertEqual(a.get("/api/owner").json()["print_summary"]["mono"],1)
+            self.assertEqual(b.get("/api/owner").json()["print_summary"]["mono"],0)
+            self.assertEqual(a.post("/api/owner/job/"+j["id"]+"/ready",json={}).json()["state"],"ready")
+            self.assertEqual(a.get("/api/owner").json()["print_summary"]["mono"],1)
+            r2=guest.post("/api/shop/"+slug+"/preview",data={"settings":json.dumps({"paper":"A4","color":"color","copies":2})},files=[("files",("sample.png",data.getvalue(),"image/png"))])
+            self.assertEqual(r2.status_code,200);j2=r2.json()
+            guest.post("/api/shop/"+slug+"/submit",json={"tracking":j2["tracking"]})
+            a.post("/api/owner/job/"+j2["id"]+"/print",json={})
+            self.assertEqual(guest.post("/api/agent/live-claim",headers=h,json={}).json()["job"]["printer_name"],"Backup A4")
+            guest.post("/api/agent/live-report/"+j2["id"],json={"state":"sent_to_printer"},headers=h)
+            a.post("/api/owner/job/"+j2["id"]+"/ready",json={})
+            self.assertEqual(a.get("/api/owner").json()["print_summary"],{"color":2,"mono":1,"demo_color":0,"demo_mono":0})
     def test_bridge_calls_confirm_once(self):
         calls=[]
         def fake(url,data=None,headers=None,method=None):

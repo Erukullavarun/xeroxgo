@@ -38,6 +38,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(client.post("/api/agent/report/"+id,headers=h2,json={"state":"demo_printed"}).status_code,404)
         self.assertEqual(client.post("/api/agent/report/"+id,headers=h,json={"state":"demo_printed"}).json()["state"],"demo_printed")
         self.assertEqual(a.post("/api/owner/job/"+id+"/ready",json={}).json()["state"],"ready")
+        self.assertEqual(a.get("/api/owner").json()["print_summary"],{"color":0,"mono":0,"demo_color":2,"demo_mono":0})
         self.assertEqual(client.post("/api/shop/"+slug+"/track",json={"tracking":tracking}).json()["state"],"ready")
         self.assertEqual(a.get("/api/owner/qr").headers["content-type"],"image/png")
         a.post("/api/logout",json={});self.assertEqual(a.get("/api/owner").status_code,401)

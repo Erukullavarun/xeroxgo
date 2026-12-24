@@ -19,3 +19,5 @@
 .counter-logo img{width:100%;height:100%;object-fit:contain;background:white}.counter-name{display:block;overflow-wrap:anywhere;font-size:21px}.counter-card h3{color:#146b68;margin:8px 0 0}.counter-card p{font-size:12px;margin:4px 0 10px}.counter-card .qr{width:min(100%,230px);image-rendering:pixelated;border:12px solid white;border-radius:12px}.counter-credit a{color:#146b68;font-weight:750}
 
 .owner-settings{border-top:1px solid #d9e2e9;padding:12px 0;margin-top:10px}.owner-settings summary{cursor:pointer;font-size:14px;color:#146b68;font-weight:700;margin-bottom:8px}.owner-settings .mono:empty{display:none}.owner-settings button{margin-top:6px}.counter-card .qr{margin-top:15px}.counter-card h3{margin-top:12px}
+
+.print-summary{padding:18px}.print-summary h2{margin-bottom:3px}.print-summary p{font-size:13px;margin:2px 0 9px}.summary-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.summary-grid>div{border:1px solid #d9e4e2;background:#f1f7f6;border-radius:11px;padding:12px;display:grid;gap:5px}.summary-grid span{font-size:13px;color:#48606d;font-weight:750}.summary-grid strong{font-size:30px;color:#146b68}

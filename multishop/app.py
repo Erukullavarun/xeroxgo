@@ -1,6 +1,7 @@
 import base64, hashlib, hmac, io, json, os, re, secrets, sqlite3, time, threading
 from contextlib import contextmanager
 from pathlib import Path
+from datetime import datetime, timezone, timedelta
 from fastapi import FastAPI, Request, HTTPException, UploadFile, File, Form
 from fastapi.responses import FileResponse, Response, JSONResponse, HTMLResponse, RedirectResponse
 from html import escape
@@ -205,11 +206,22 @@ def login(r:Request,data:dict):
 def logout(r:Request):
     with db() as c: c.execute("DELETE FROM session WHERE token=?",(digest(r.cookies.get("xg_session","")),))
     response=JSONResponse({"ok":True});response.delete_cookie("xg_session");return response
+def print_summary(c,shop_id):
+    # Local business day in India; only owner-confirmed completion counts.
+    ist=timezone(timedelta(hours=5,minutes=30))
+    start=int(datetime.now(ist).replace(hour=0,minute=0,second=0,microsecond=0).timestamp())
+    totals={"color":0,"mono":0,"demo_color":0,"demo_mono":0}
+    for j in c.execute("SELECT pages,settings,print_mode FROM job WHERE shop=? AND state='ready' AND updated>=?",(shop_id,start)):
+        opts=json.loads(j["settings"]);key=opts.get("color")
+        if key not in ("color","mono"):continue
+        if j["print_mode"]!="live":key="demo_"+key
+        totals[key]+=int(j["pages"])*int(opts["copies"])
+    return totals
 @app.get("/api/owner")
 def dashboard(r:Request):
     with db() as c:
         cleanup(c);s=owner(c,r); rows=c.execute("SELECT * FROM job WHERE shop=? AND state!='preview' ORDER BY created DESC LIMIT 50",(s["id"],)).fetchall()
-        return {"name":s["name"],"slug":s["slug"],"customer_path":customer_path(s["slug"]),"logo":s["logo"],"agent_online":s["heartbeat"]>now()-20,"agent_kind":s["agent_kind"],"live_print_enabled":LIVE_PRINT,"printers":json.loads(s["printer_options"] or "[]"),"selected_printer":s["selected_printer"],"jobs":[obj(j) for j in rows]}
+        return {"name":s["name"],"slug":s["slug"],"customer_path":customer_path(s["slug"]),"logo":s["logo"],"agent_online":s["heartbeat"]>now()-20,"agent_kind":s["agent_kind"],"live_print_enabled":LIVE_PRINT,"printers":json.loads(s["printer_options"] or "[]"),"selected_printer":s["selected_printer"],"print_summary":print_summary(c,s["id"]),"jobs":[obj(j) for j in rows]}
 @app.post("/api/owner/profile")
 def update_profile(r:Request,data:dict):
     name=data.get("name")
