@@ -7,6 +7,7 @@ from html import escape
 from urllib.parse import quote
 from fastapi.staticfiles import StaticFiles
 from layout import render
+from office_converter import local_office_available, OFFICE_EXTS
 ROOT=Path(__file__).parent
 DB=os.environ.get("XEROX_DEMO_DB", str(ROOT/"data/demo.sqlite"))
 Path(DB).parent.mkdir(parents=True,exist_ok=True)
@@ -213,11 +214,11 @@ def logo(r:Request, data:dict):
     with db() as c: s=owner(c,r);c.execute("UPDATE shop SET logo=? WHERE id=?",(encoded,s["id"]))
     return {"ok":True}
 @app.get("/api/shop/{slug}")
-def shop(slug:str):
+def shop(r:Request,slug:str):
     with db() as c:
         s=c.execute("SELECT name,logo,slug FROM shop WHERE slug=?",(slug,)).fetchone()
         if not s:err("Shop not found.",404)
-        return dict(s)
+        return {**dict(s),"office_enabled":local_office_available() and bool(r.client and r.client.host in ("127.0.0.1","::1"))}
 @app.post("/api/shop/{slug}/preview")
 def preview(r:Request,slug:str, settings:str=Form(...), adjustments:str=Form("[]"), files:list[UploadFile]=File(...)):
     throttle(("preview",r.client.host if r.client else "unknown",slug),12,300)
@@ -230,6 +231,8 @@ def preview(r:Request,slug:str, settings:str=Form(...), adjustments:str=Form("[]
         if c.execute("SELECT COUNT(*) FROM job WHERE shop=? AND state IN ('preview','waiting','approved','claimed')",(sid,)).fetchone()[0]>=20:err("Shop queue is full.",429)
     parts=[];size=0
     for f in files:
+        if Path(f.filename or "").suffix.lower() in OFFICE_EXTS and not (local_office_available() and r.client and r.client.host in ("127.0.0.1","::1")):
+            err("Office conversion is only enabled for local offline testing. Export to PDF first.",422)
         b=f.file.read(10*1024*1024+1);size+=len(b)
         if not b or len(b)>10*1024*1024 or size>20*1024*1024:err("Upload up to 10 MB per file and 20 MB per order.")
         parts.append((f.filename,b))
@@ -318,3 +321,4 @@ def qr(r:Request):
             if black: draw.rectangle(((x+4)*scale,(y+4)*scale,(x+5)*scale-1,(y+5)*scale-1),fill="black")
     out=io.BytesIO();image.save(out,format="PNG")
     return Response(out.getvalue(),media_type="image/png")
+

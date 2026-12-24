@@ -1,5 +1,8 @@
 """Render approved customer layouts into the same PDF used for printing."""
-import io, math
+import io, math, textwrap
+from html import escape
+from pathlib import Path
+from office_converter import OFFICE_EXTS, convert_local_office
 import fitz
 from PIL import Image, ImageOps
 
@@ -45,7 +48,35 @@ def validate_settings(s):
     photo_width=finite(s.get("photo_width"),15,100,35); photo_height=finite(s.get("photo_height"),15,150,45)
     return dict(paper=paper,per_sheet=n,copies=copies,color=color,orientation=orientation,fit=fit,margin=margin,mode=mode,photo_count=preset,photo_width=photo_width,photo_height=photo_height)
 
+def plain_document_pdf(data):
+    """Render bounded UTF-8 plain text to a PDF, without interpreting markup."""
+    if not data or len(data)>256*1024: raise ValueError("Choose a UTF-8 text file under 256 KB.")
+    text=data.decode("utf-8-sig",errors="strict")
+    if any(ord(c)<32 and c not in "\r\n\t" for c in text): raise ValueError("Binary data is not a text document.")
+    if not text.strip(): raise ValueError("Empty text document.")
+    # Short physical lines prevent clipping in a narrow printed column.
+    lines=[]
+    for line in text.expandtabs(4).splitlines():
+        lines.extend(textwrap.wrap(line,width=84,expand_tabs=False,replace_whitespace=False,drop_whitespace=False) or [""])
+    if len(lines)>2400: raise ValueError("Text document exceeds the preview page limit.")
+    content='<pre>'+escape("\n".join(lines))+'</pre>'
+    story=fitz.Story(content,user_css="pre {font-family:monospace; font-size:10pt; line-height:1.3;}")
+    out=io.BytesIO(); writer=fitz.DocumentWriter(out)
+    page=fitz.paper_rect("a4")
+    try:
+        for _ in range(MAX_PAGES):
+            device=writer.begin_page(page)
+            more,_=story.place(page+(36,36,-36,-36));story.draw(device);writer.end_page()
+            if not more: break
+        else: raise ValueError("Text document exceeds the preview page limit.")
+    finally: writer.close()
+    return out.getvalue()
+
 def source_pages(name, data, selection="all"):
+    if Path(name).suffix.lower() in (".txt",".csv"):
+        data=plain_document_pdf(data)
+    elif Path(name).suffix.lower() in OFFICE_EXTS:
+        data=convert_local_office(name,data)
     if data[:5] == b"%PDF-":
         with fitz.open(stream=data,filetype="pdf") as pdf:
             if pdf.needs_pass or not 1<=pdf.page_count<=MAX_PAGES: raise ValueError("Use an unlocked PDF of up to 40 pages.")
@@ -81,6 +112,8 @@ def render(files, settings, adjustments=None):
     n=s["per_sheet"]; cols=1 if n==1 else 2; rows=math.ceil(n/cols)
     cw=(W-2*margin-(cols-1)*gap)//cols; ch=(H-2*margin-(rows-1)*gap)//rows
     if cw<1 or ch<1: raise ValueError("Margins are too large.")
+    if s["mode"]!="documents" and any(Path(name).suffix.lower() in (".txt",".csv")+OFFICE_EXTS for name,_ in files):
+        raise ValueError("Choose Print documents for text files.")
     if s["mode"]=="passport": return render_passport(files,s,adjustments,width,height,W,H,margin,gap)
     pdf=fitz.open(); thumbs=[]; sheet=None; i=0
     try:
@@ -157,3 +190,4 @@ def render_passport(files,s,adjustments,width,height,W,H,margin,gap):
         if len(thumbs)*s["copies"]>100:raise ValueError("Too many sheets.")
         return pdf.tobytes(garbage=4,deflate=True),thumbs,s
     finally:pdf.close()
+
