@@ -1,0 +1,125 @@
+"""Render approved customer layouts into the same PDF used for printing."""
+import io, math
+import fitz
+from PIL import Image, ImageOps
+
+PAPERS = {"A4": (210, 297), "A5": (148, 210), "Letter": (215.9, 279.4), "Legal": (215.9, 355.6), "4x6": (101.6, 152.4)}
+DPI = 200
+MAX_PAGES = 40
+MAX_PIXELS = 25_000_000
+Image.MAX_IMAGE_PIXELS = MAX_PIXELS
+
+def finite(value, low, high, default):
+    try:
+        value = float(value)
+        if math.isfinite(value) and low <= value <= high:
+            return value
+    except (TypeError, ValueError):
+        pass
+    return default
+
+def geometry(iw, ih, w, h, mode="fit", zoom=1, x=0, y=0):
+    ratio = (max if mode == "fill" else min)(w / iw, h / ih) * zoom
+    dw, dh = max(1, round(iw * ratio)), max(1, round(ih * ratio))
+    return round((w-dw)/2 + x*w), round((h-dh)/2 + y*h), dw, dh
+
+def validate_settings(s):
+    if not isinstance(s, dict): raise ValueError("Choose the print settings.")
+    paper=s.get("paper","A4")
+    if paper not in PAPERS: raise ValueError("Unsupported paper.")
+    n=s.get("per_sheet",1)
+    if type(n) is not int or n not in (1,2,3,4,6): raise ValueError("Choose 1, 2, 3, 4 or 6 per sheet.")
+    copies=s.get("copies",1)
+    if type(copies) is not int or not 1 <= copies <= 5: raise ValueError("Choose 1–5 copies.")
+    color=s.get("color","mono")
+    if color not in ("mono","color"): raise ValueError("Choose a colour mode.")
+    orientation=s.get("orientation","portrait")
+    if orientation not in ("portrait","landscape"): raise ValueError("Choose orientation.")
+    fit=s.get("fit","fit")
+    if fit not in ("fit","fill"): raise ValueError("Choose fit or fill.")
+    margin=finite(s.get("margin"),3,20,5)
+    return dict(paper=paper,per_sheet=n,copies=copies,color=color,orientation=orientation,fit=fit,margin=margin)
+
+def source_pages(name, data, selection="all"):
+    if data[:5] == b"%PDF-":
+        with fitz.open(stream=data,filetype="pdf") as pdf:
+            if pdf.needs_pass or not 1<=pdf.page_count<=MAX_PAGES: raise ValueError("Use an unlocked PDF of up to 40 pages.")
+            indexes=list(range(pdf.page_count))
+            if selection and selection != "all":
+                indexes=[]
+                for bit in selection.split(","):
+                    parts=bit.strip().split("-")
+                    if len(parts)>2 or not all(p.isdigit() for p in parts): raise ValueError("Use page ranges like 1-3,5.")
+                    start=int(parts[0]); end=int(parts[-1])
+                    if not 1<=start<=end<=pdf.page_count: raise ValueError("Page range is outside the PDF.")
+                    indexes.extend(range(start-1,end))
+                indexes=list(dict.fromkeys(indexes))
+            for idx in indexes:
+                page=pdf[idx]
+                scale=min(DPI/72,2400/max(page.rect.width,page.rect.height))
+                pix=page.get_pixmap(matrix=fitz.Matrix(scale,scale),alpha=False,annots=True)
+                yield Image.frombytes("RGB",(pix.width,pix.height),pix.samples)
+    else:
+        with Image.open(io.BytesIO(data)) as im:
+            if im.format not in ("JPEG","PNG","WEBP"): raise ValueError("Choose PDF, JPEG, PNG or WebP.")
+            if im.width*im.height>MAX_PIXELS: raise ValueError("Image resolution is too large.")
+            im=ImageOps.exif_transpose(im).convert("RGBA")
+            bg=Image.new("RGB",im.size,"white");bg.paste(im,mask=im.getchannel("A"));yield bg
+
+def render(files, settings, adjustments=None):
+    s=validate_settings(settings)
+    adjustments=adjustments or []
+    width,height=PAPERS[s["paper"]]
+    if s["orientation"]=="landscape": width,height=height,width
+    W,H=round(width*DPI/25.4),round(height*DPI/25.4)
+    margin=round(s["margin"]*DPI/25.4); gap=round(2*DPI/25.4)
+    n=s["per_sheet"]; cols=1 if n==1 else 2; rows=math.ceil(n/cols)
+    cw=(W-2*margin-(cols-1)*gap)//cols; ch=(H-2*margin-(rows-1)*gap)//rows
+    if cw<1 or ch<1: raise ValueError("Margins are too large.")
+    pdf=fitz.open(); thumbs=[]; sheet=None; i=0
+    try:
+        for fileidx,(name,data) in enumerate(files):
+            opts=adjustments[fileidx] if fileidx<len(adjustments) and isinstance(adjustments[fileidx],dict) else {}
+            for img in source_pages(name,data,opts.get("pages","all")):
+                if i>=MAX_PAGES: raise ValueError("Too many pages or photos.")
+                if i%n==0: sheet=Image.new("RGB",(W,H),"white")
+                rotation=opts.get("rotate",0)
+                if rotation in (90,180,270): img=img.rotate(-rotation,expand=True)
+                mode=opts.get("fit",s["fit"]); mode=mode if mode in ("fit","fill") else s["fit"]
+                zoom=finite(opts.get("zoom"),.2,3,1)
+                x=finite(opts.get("x"),-1,1,0); y=finite(opts.get("y"),-1,1,0)
+                left,top,dw,dh=geometry(img.width,img.height,cw,ch,mode,zoom,x,y)
+                # Optional exact printed dimensions, bounded to the selected cell.
+                mmw=finite(opts.get("width_mm"),1,cw*25.4/DPI,0)
+                mmh=finite(opts.get("height_mm"),1,ch*25.4/DPI,0)
+                if mmw or mmh:
+                    dw=round(mmw*DPI/25.4) if mmw else round(mmh*DPI/25.4*img.width/img.height)
+                    dh=round(mmh*DPI/25.4) if mmh else round(mmw*DPI/25.4*img.height/img.width)
+                    if dw>cw or dh>ch: raise ValueError("Custom photo dimensions exceed the selected cell.")
+                    left=round((cw-dw)/2+x*cw);top=round((ch-dh)/2+y*ch)
+                # Crop into the physical frame before compositing.
+                cell=Image.new("RGB",(cw,ch),"white")
+                x0,y0=max(0,left),max(0,top)
+                x1,y1=min(cw,left+dw),min(ch,top+dh)
+                if x1>x0 and y1>y0:
+                    # Resample only the visible part, avoiding huge intermediate images.
+                    box=((x0-left)*img.width/dw,(y0-top)*img.height/dh,(x1-left)*img.width/dw,(y1-top)*img.height/dh)
+                    img=img.resize((x1-x0,y1-y0),Image.Resampling.LANCZOS,box=box)
+                    if s["color"]=="mono": img=ImageOps.grayscale(img).convert("RGB")
+                    cell.paste(img,(x0,y0))
+                slot=i%n; sheet.paste(cell,(margin+(slot%cols)*(cw+gap),margin+(slot//cols)*(ch+gap)))
+                i+=1
+                if i%n==0: add_sheet(pdf,thumbs,sheet,width,height);sheet=None
+        if sheet is not None: add_sheet(pdf,thumbs,sheet,width,height)
+        if not i: raise ValueError("Choose files first.")
+        if len(thumbs)*s["copies"]>100: raise ValueError("Limit each job to 100 printed sheets.")
+        return pdf.tobytes(garbage=4,deflate=True),thumbs,s
+    finally: pdf.close()
+
+def add_sheet(pdf, thumbs, sheet, width, height):
+    raw=io.BytesIO();sheet.save(raw,format="JPEG",quality=92)
+    p=pdf.new_page(width=width*72/25.4,height=height*72/25.4)
+    p.insert_image(p.rect,stream=raw.getvalue())
+    thumb=sheet.copy();thumb.thumbnail((680,940))
+    raw=io.BytesIO();thumb.save(raw,format="JPEG",quality=84)
+    thumbs.append(raw.getvalue())
